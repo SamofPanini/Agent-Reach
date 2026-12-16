@@ -58,6 +58,38 @@ def configured_port() -> int:
 
 
 CDP_PORT = configured_port()
+
+_PROXY_ENV_VARS = (
+    "https_proxy",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+    "http_proxy",
+    "HTTP_PROXY",
+)
+
+
+def browser_proxy() -> str:
+    """Proxy for the dedicated browser: `configure proxy` first, else environment.
+
+    Upstream only honoured the saved config value, so on hosts where egress
+    must go through the environment proxy (HTTPS_PROXY / ALL_PROXY /
+    HTTP_PROXY) the dedicated browser connected directly and every site
+    fetch failed. Only the environment is read as a fallback; no proxy
+    address or credential is stored in code or logs. With neither set this
+    returns "" and behaviour matches upstream.
+    """
+    with contextlib.suppress(Exception):
+        from agent_reach.config import Config
+
+        saved = Config(read_only=True).get("proxy")
+        if saved:
+            return str(saved)
+    for name in _PROXY_ENV_VARS:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return ""
 CDP_URL = f"http://127.0.0.1:{CDP_PORT}"
 _CONTEXT_RE = re.compile(r"^\s*(\S+)\s+[—-]\s+connected\b", re.M)
 
@@ -81,6 +113,70 @@ OPENCLI_EXTENSION_SHA256 = "804aca7a1ea7e80f301ee985b7029c24a1a0a741d1953ccf263d
 OPENCLI_RELEASE_API = f"https://api.github.com/repos/jackwener/OpenCLI/releases/tags/{OPENCLI_RELEASE_TAG}"
 _USER_AGENT = "agent-reach"
 
+
+
+def _pem_certificates(bundle: str) -> list:
+    """Split a PEM bundle into individual certificate blocks."""
+    blocks, current = [], []
+    for line in bundle.splitlines():
+        if "BEGIN CERTIFICATE" in line:
+            current = [line]
+        elif current:
+            current.append(line)
+            if "END CERTIFICATE" in line:
+                blocks.append("\n".join(current) + "\n")
+                current = []
+    return blocks
+
+
+def ensure_proxy_ca_trusted() -> None:
+    """Trust the host CA bundle (SSL_CERT_FILE) in Chromium's NSS database.
+
+    Authenticated egress proxies on some hosts terminate TLS with a private
+    CA that curl/Python trust via SSL_CERT_FILE but Chromium does not, so
+    every page fails ERR_CERT_AUTHORITY_INVALID once the tunnel works.
+    Import that exact bundle into ~/.pki/nssdb instead of ignoring
+    certificate errors. No-op without a proxy, bundle, or certutil.
+    """
+    if not browser_proxy():
+        return
+    bundle_path = os.environ.get("SSL_CERT_FILE", "")
+    certutil = shutil.which("certutil")
+    if not bundle_path or not certutil:
+        return
+    try:
+        bundle = Path(bundle_path).read_text("utf-8", "replace")
+    except OSError:
+        return
+    certificates = _pem_certificates(bundle)
+    if not certificates:
+        return
+    nssdb = home_dir() / ".pki" / "nssdb"
+    try:
+        make_private_dir(nssdb)
+        if not (nssdb / "cert9.db").exists():
+            subprocess.run([certutil, "-d", f"sql:{nssdb}", "-N", "--empty-password"],
+                           capture_output=True, timeout=15)
+        listed = subprocess.run([certutil, "-d", f"sql:{nssdb}", "-L"],
+                                capture_output=True, timeout=15, text=True)
+        existing = listed.stdout if listed.returncode == 0 else ""
+        for certificate in certificates:
+            nickname = "reach-ca-" + hashlib.sha256(certificate.encode()).hexdigest()[:16]
+            if nickname in existing:
+                continue
+            with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as handle:
+                handle.write(certificate)
+                temp_path = handle.name
+            try:
+                # Re-importing an existing nickname fails; that is fine.
+                subprocess.run([certutil, "-d", f"sql:{nssdb}", "-A", "-t", "C,,",
+                                "-n", nickname, "-i", temp_path],
+                               capture_output=True, timeout=15)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.unlink(temp_path)
+    except (OSError, subprocess.TimeoutExpired):
+        return
 
 def browser_root() -> Path:
     return home_dir() / ".agent-reach" / "browser"
@@ -387,6 +483,15 @@ def chrome_argv(exe: str, url: str, *, pipe: bool, headless: bool = True) -> Lis
     ]
     if headless:
         argv += ["--headless=new"]
+    proxy = browser_proxy()
+    if proxy:
+        # Chrome flags cannot carry proxy credentials; pass only scheme/host/port.
+        # The CloakBrowser path receives the full value via REACH_BROWSER_PROXY.
+        parsed = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
+        if parsed.hostname and parsed.port:
+            host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+            argv += [f"--proxy-server={parsed.scheme}://{host}:{parsed.port}",
+                     "--proxy-bypass-list=localhost;127.0.0.1;[::1]"]
     if pipe:
         argv += ["--remote-debugging-pipe", "--enable-unsafe-extension-debugging"]
     if os.environ.get("AGENT_REACH_TEST_MOCK_KEYCHAIN") == "1":
@@ -498,6 +603,7 @@ def _launch(url: str, *, headless: bool = True) -> None:
     if is_running():
         raise ReachError(UPSTREAM_BROKEN, "The dedicated debugging port is already in use; no browser was changed")
     exe = ensure_chrome()
+    ensure_proxy_ca_trusted()
     _prepare_shared_profile()
     make_private_dir(profile_dir())
     from . import state as ledger
@@ -528,7 +634,7 @@ def _launch(url: str, *, headless: bool = True) -> None:
             stdin=subprocess.DEVNULL, stdout=log, stderr=log,
             env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[2]),
                  "CLOAKBROWSER_AUTO_UPDATE": "false",
-                 "REACH_BROWSER_PROXY": str(Config(read_only=True).get("proxy") or ""),
+                 "REACH_BROWSER_PROXY": browser_proxy(),
                  "REACH_BROWSER_PORT": str(CDP_PORT),
                  "CLOAKBROWSER_CACHE_DIR": str(browser_root().parent / "cloak-binaries")}, **_detach_kwargs(),
         )

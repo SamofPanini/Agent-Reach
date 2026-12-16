@@ -12,10 +12,14 @@ by upstream tools. Snapshot writes are serialized with logout/removal.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import os
+import select
+import socket
 import subprocess
 import sys
+import threading
 import time
 from typing import Optional
 from urllib.parse import unquote, urlsplit
@@ -70,19 +74,93 @@ def _load_extension(conn) -> None:
         print(f"Extensions.loadUnpacked failed: {reply.get('error')}", file=sys.stderr, flush=True)
 
 
+def _relay_connection(client, upstream_host, upstream_port, auth_header):
+    """Forward one browser proxy connection to the upstream proxy with auth.
+
+    Chromium's inline proxy-auth and Playwright's CDP auth interceptor both
+    fail against some authenticated egress proxies
+    (ERR_TUNNEL_CONNECTION_FAILED while curl/socket CONNECT succeed). The
+    browser therefore talks to a loopback relay with no credentials; only
+    this hop adds Proxy-Authorization.
+    """
+    upstream = None
+    try:
+        data = b""
+        while b"\r\n\r\n" not in data and len(data) < 65536:
+            chunk = client.recv(4096)
+            if not chunk:
+                return
+            data += chunk
+        head, rest = data.split(b"\r\n\r\n", 1)
+        lines = [line for line in head.split(b"\r\n")
+                 if not line.lower().startswith(b"proxy-authorization:")]
+        lines.append(auth_header)
+        upstream = socket.create_connection((upstream_host, upstream_port), timeout=15)
+        upstream.sendall(b"\r\n".join(lines) + b"\r\n\r\n" + rest)
+        sockets = [client, upstream]
+        while True:
+            ready, _, _ = select.select(sockets, [], [], 120)
+            if not ready:
+                return
+            for sock in ready:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    return
+                (upstream if sock is client else client).sendall(chunk)
+    except OSError:
+        return
+    finally:
+        for sock in (client, upstream):
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.close()
+
+
+def _start_proxy_relay(proxy):
+    """Start the loopback relay for an authenticated proxy; return its port."""
+    parsed = urlsplit(proxy if "://" in proxy else "http://" + proxy)
+    if not parsed.hostname or not parsed.port or not parsed.username:
+        return None
+    credentials = unquote(parsed.username) + ":" + unquote(parsed.password or "")
+    auth_header = b"Proxy-Authorization: Basic " + base64.b64encode(credentials.encode())
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    server.listen(50)
+    port = server.getsockname()[1]
+
+    def accept_loop():
+        while True:
+            try:
+                client, _ = server.accept()
+            except OSError:
+                return
+            threading.Thread(target=_relay_connection,
+                             args=(client, parsed.hostname, parsed.port, auth_header),
+                             daemon=True).start()
+
+    threading.Thread(target=accept_loop, daemon=True).start()
+    return port
+
+
+def _cloak_proxy_options(proxy):
+    if not proxy:
+        return None
+    relay_port = _start_proxy_relay(proxy)
+    if relay_port is not None:
+        return {"server": "http://127.0.0.1:" + str(relay_port),
+                "bypass": "localhost,127.0.0.1,[::1]"}
+    parsed = urlsplit(proxy if "://" in proxy else "http://" + proxy)
+    host = "[" + parsed.hostname + "]" if parsed.hostname and ":" in parsed.hostname else parsed.hostname
+    return {"server": parsed.scheme + "://" + str(host) + ":" + str(parsed.port),
+            "bypass": "localhost,127.0.0.1,[::1]"}
+
+
 def _launch_cloak(url: str, *, headless: bool = True):
     """Use the SDK's public launcher; one persistent profile, no site rules."""
     from cloakbrowser import launch_persistent_context
 
-    proxy = os.environ.get("REACH_BROWSER_PROXY")
-    proxy_options = None
-    if proxy:
-        parsed = urlsplit(proxy if "://" in proxy else "http://" + proxy)
-        host = f"[{parsed.hostname}]" if parsed.hostname and ":" in parsed.hostname else parsed.hostname
-        proxy_options = {"server": f"{parsed.scheme}://{host}:{parsed.port}",
-                         "bypass": "localhost,127.0.0.1,[::1]"}
-        if parsed.username:
-            proxy_options.update(username=unquote(parsed.username), password=unquote(parsed.password or ""))
+    proxy_options = _cloak_proxy_options(os.environ.get("REACH_BROWSER_PROXY"))
 
 
     ctx = launch_persistent_context(

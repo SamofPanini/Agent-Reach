@@ -229,8 +229,11 @@ def test_cloak_launcher_shares_profile_and_keeps_bridge_off_proxy(home, monkeypa
     assert launch.call_args.args == (str(browser.profile_dir()),)
     assert kwargs["headless"] is True
     assert kwargs["extension_paths"] == [str(browser.extension_dir())]
-    assert kwargs["proxy"] == {"server": "http://127.0.0.1:7890", "username": "user", "password": "pass",
-                                "bypass": "localhost,127.0.0.1,[::1]"}
+    # Authenticated proxies go through a loopback relay; credentials never
+    # reach Chromium's proxy settings or process arguments.
+    assert kwargs["proxy"]["bypass"] == "localhost,127.0.0.1,[::1]"
+    assert kwargs["proxy"]["server"].startswith("http://127.0.0.1:")
+    assert "username" not in kwargs["proxy"] and "password" not in kwargs["proxy"]
 
 
 def test_migration_keeps_old_profile_and_restores_one_shared_destination(home, monkeypatch):
