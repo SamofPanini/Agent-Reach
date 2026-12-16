@@ -40,6 +40,8 @@ def session_env(tool: str) -> dict:
         # bili-cli falls back to reading the user's own browser cookies with
         # browser-cookie3, which on Windows finds them without HOME. Shadow that
         # module so the import fails and bili-cli uses only its saved login.
+        # The same directory's sitecustomize copies any environment proxy into
+        # bilibili-api's settings, which otherwise override it with proxy="".
         env["PYTHONPATH"] = str(Path(__file__).parent / "no_browser_cookies")
     return env
 
