@@ -6,6 +6,8 @@ wraps it in {schema_version, ok, action, result, error}.
 
 from __future__ import annotations
 
+import contextlib
+
 import hashlib
 import json
 import os
@@ -1037,6 +1039,7 @@ CONFIG_KEYS = {"groq-key": "groq_api_key", "openai-key": "openai_api_key", "prox
                "session-reuse-sites": "session_reuse_sites",
                "github-use-env-token": "github_use_env_token",
                "skill-dir": "skill_dir",
+               "proxy-ca-sha256": "proxy_ca_sha256",
 }
 
 
@@ -1058,6 +1061,20 @@ def configure(key: str, value: str) -> dict:
         parsed = value.strip().lower() in ("1", "true", "yes")
     elif key == "browser-port":
         parsed = int(value)
+    elif key == "proxy-ca-sha256":
+        # Explicit opt-in for trusting one proxy CA in the dedicated
+        # browser only; "none" clears it and removes the imported cert.
+        from . import browser
+
+        try:
+            parsed = browser.normalize_ca_fingerprint(value)
+        except ValueError as exc:
+            raise ReachError(BAD_INPUT, str(exc)) from None
+        if parsed is None:
+            Config().delete(CONFIG_KEYS[key])
+            with contextlib.suppress(Exception):
+                browser.remove_proxy_ca_trusted()
+            return {"key": key, "saved": True, "cleared": True}
     else:
         parsed = value
     Config().set(CONFIG_KEYS[key], parsed)

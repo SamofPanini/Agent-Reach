@@ -15,8 +15,10 @@ import argparse
 import base64
 import contextlib
 import os
+import ipaddress
 import select
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -53,7 +55,7 @@ def _launch_with_pipe(chrome: str, url: str, *, headless: bool = True):
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             close_fds=False,  # Python fds are non-inheritable by default; only 3/4 get through
             preexec_fn=place_pipe,  # noqa: PLW1509 - single-threaded here
-            start_new_session=True,
+            start_new_session=True, env=_browser_env(),
         )
     finally:
         os.close(child_in)
@@ -74,32 +76,170 @@ def _load_extension(conn) -> None:
         print(f"Extensions.loadUnpacked failed: {reply.get('error')}", file=sys.stderr, flush=True)
 
 
-def _relay_connection(client, upstream_host, upstream_port, auth_header):
-    """Forward one browser proxy connection to the upstream proxy with auth.
+#: Relay limits: a local auth gateway for one browser, not a general proxy.
+_RELAY_MAX_CONNECTIONS = 32
+_RELAY_HANDSHAKE_TIMEOUT = 15.0
+_RELAY_CONNECT_TIMEOUT = 15.0
+_RELAY_IDLE_TIMEOUT = 120.0
+_RELAY_ALLOWED_PORTS = frozenset({80, 443, 8080, 8443})
+_RELAY_MAX_HEAD = 65536
+
+
+class ProxyRelayError(RuntimeError):
+    """Refused proxy configuration; message never contains credentials."""
+
+
+def _browser_env() -> dict:
+    """Browser process environment; dedicated HOME when a proxy CA is authorized.
+
+    Chromium reads its NSS trust database from $HOME/.pki/nssdb. The parent
+    only sets REACH_BROWSER_CA_SHA256 after explicit user opt-in, and the
+    matching certificate was imported into the dedicated browser HOME, so
+    trust never leaks into the user's general NSS database.
+    """
+    env = dict(os.environ)
+    if env.get("REACH_BROWSER_CA_SHA256"):
+        env["HOME"] = str(browser.browser_home_dir())
+    return env
+
+
+def _consume_proxy_handoff() -> Optional[str]:
+    """Read the one-shot 0600 proxy handoff file and delete it immediately.
+
+    Falls back to the legacy REACH_BROWSER_PROXY variable (popped so child
+    processes do not inherit it) for direct/test invocation.
+    """
+    path = os.environ.pop("REACH_BROWSER_PROXY_FILE", "")
+    if path:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                return handle.read().strip() or None
+        except OSError:
+            return None
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+    return os.environ.pop("REACH_BROWSER_PROXY", None)
+
+
+def _resolve_upstream(host: str, port: int) -> list:
+    """Resolve the upstream proxy once; connecting to the checked address
+    avoids a second, unchecked DNS answer (rebinding) at connect time."""
+    try:
+        return [str(ipaddress.ip_address(host))]
+    except ValueError:
+        pass
+    infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    addresses = []
+    for info in infos:
+        address = info[4][0]
+        if address not in addresses:
+            addresses.append(address)
+    if not addresses:
+        raise ProxyRelayError("upstream proxy host did not resolve")
+    return addresses
+
+
+def _upstream_tls_context() -> ssl.SSLContext:
+    """Verified TLS for an https upstream proxy; CA from SSL_CERT_FILE if set."""
+    context = ssl.create_default_context()
+    bundle = os.environ.get("SSL_CERT_FILE", "")
+    if bundle:
+        with contextlib.suppress(OSError, ssl.SSLError):
+            context.load_verify_locations(cafile=bundle)
+    return context
+
+
+def _connect_upstream(scheme: str, host: str, port: int):
+    addresses = _resolve_upstream(host, port)
+    if scheme == "http" and any(ipaddress.ip_address(a).is_global for a in addresses):
+        # Basic credentials must not cross a public network in cleartext.
+        # Loopback/private/link-local egress proxies (the local-host case)
+        # stay usable; anything else needs an https proxy.
+        raise ProxyRelayError(
+            "refusing to send proxy credentials over cleartext http to a "
+            "public upstream; use an https proxy")
+    last_error = None
+    for address in addresses:
+        try:
+            raw = socket.create_connection((address, port), timeout=_RELAY_CONNECT_TIMEOUT)
+        except OSError as exc:
+            last_error = exc
+            continue
+        if scheme == "https":
+            try:
+                return _upstream_tls_context().wrap_socket(raw, server_hostname=host)
+            except (OSError, ssl.SSLError) as exc:
+                raw.close()
+                raise ProxyRelayError(
+                    "TLS to the https upstream proxy could not be verified") from exc
+        return raw
+    raise ProxyRelayError("upstream proxy is unreachable") from last_error
+
+
+def _valid_connect_target(target: bytes) -> bool:
+    try:
+        host, _, port_text = target.decode("ascii").rpartition(":")
+        port = int(port_text)
+    except (UnicodeDecodeError, ValueError):
+        return False
+    return bool(host) and port in _RELAY_ALLOWED_PORTS
+
+
+def _reject(client, status: bytes) -> None:
+    with contextlib.suppress(OSError):
+        client.sendall(b"HTTP/1.1 " + status + b"\r\nContent-Length: 0\r\n\r\n")
+
+
+def _relay_connection(client, scheme, upstream_host, upstream_port, auth_header):
+    """Forward one browser CONNECT to the upstream proxy with auth.
 
     Chromium's inline proxy-auth and Playwright's CDP auth interceptor both
     fail against some authenticated egress proxies
     (ERR_TUNNEL_CONNECTION_FAILED while curl/socket CONNECT succeed). The
     browser therefore talks to a loopback relay with no credentials; only
-    this hop adds Proxy-Authorization.
+    this hop adds Proxy-Authorization. The relay accepts CONNECT to a
+    small port allowlist only, with handshake/connect/idle timeouts.
+    Residual risk, stated plainly: any same-account local process that
+    finds the random loopback port while the browser session lives can
+    use the relay; it cannot read the credentials from it.
     """
     upstream = None
     try:
+        client.settimeout(_RELAY_HANDSHAKE_TIMEOUT)
         data = b""
-        while b"\r\n\r\n" not in data and len(data) < 65536:
+        while b"\r\n\r\n" not in data and len(data) < _RELAY_MAX_HEAD:
             chunk = client.recv(4096)
             if not chunk:
                 return
             data += chunk
+        if b"\r\n\r\n" not in data:
+            _reject(client, b"431 Request Header Fields Too Large")
+            return
         head, rest = data.split(b"\r\n\r\n", 1)
-        lines = [line for line in head.split(b"\r\n")
+        lines = head.split(b"\r\n")
+        parts = lines[0].split(b" ")
+        if len(parts) != 3 or parts[0] != b"CONNECT" or not parts[2].startswith(b"HTTP/"):
+            _reject(client, b"405 Method Not Allowed")
+            return
+        if not _valid_connect_target(parts[1]):
+            _reject(client, b"403 Forbidden")
+            return
+        lines = [line for line in lines
                  if not line.lower().startswith(b"proxy-authorization:")]
         lines.append(auth_header)
-        upstream = socket.create_connection((upstream_host, upstream_port), timeout=15)
+        try:
+            upstream = _connect_upstream(scheme, upstream_host, upstream_port)
+        except ProxyRelayError:
+            _reject(client, b"502 Bad Gateway")
+            return
+        upstream.settimeout(_RELAY_HANDSHAKE_TIMEOUT)
         upstream.sendall(b"\r\n".join(lines) + b"\r\n\r\n" + rest)
+        client.settimeout(None)
+        upstream.settimeout(None)
         sockets = [client, upstream]
         while True:
-            ready, _, _ = select.select(sockets, [], [], 120)
+            ready, _, _ = select.select(sockets, [], [], _RELAY_IDLE_TIMEOUT)
             if not ready:
                 return
             for sock in ready:
@@ -117,17 +257,43 @@ def _relay_connection(client, upstream_host, upstream_port, auth_header):
 
 
 def _start_proxy_relay(proxy):
-    """Start the loopback relay for an authenticated proxy; return its port."""
+    """Start the loopback relay for an authenticated proxy; return its port.
+
+    Only http/https proxies are relayed. An authenticated proxy of any
+    other scheme is refused explicitly instead of silently dropping its
+    credentials. The relay lives and dies with the watcher (browser
+    session) on a random loopback port, capped at
+    _RELAY_MAX_CONNECTIONS concurrent connections.
+    """
     parsed = urlsplit(proxy if "://" in proxy else "http://" + proxy)
     if not parsed.hostname or not parsed.port or not parsed.username:
         return None
+    if parsed.scheme not in ("http", "https"):
+        raise ProxyRelayError(
+            f"authenticated {parsed.scheme} proxies are not relayed; "
+            "use an http or https proxy")
+    if parsed.scheme == "http":
+        # Fail at startup, not per connection, for public cleartext auth.
+        addresses = _resolve_upstream(parsed.hostname, parsed.port)
+        if any(ipaddress.ip_address(a).is_global for a in addresses):
+            raise ProxyRelayError(
+                "refusing to send proxy credentials over cleartext http to a "
+                "public upstream; use an https proxy")
     credentials = unquote(parsed.username) + ":" + unquote(parsed.password or "")
     auth_header = b"Proxy-Authorization: Basic " + base64.b64encode(credentials.encode())
     server = socket.socket()
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(("127.0.0.1", 0))
-    server.listen(50)
+    server.listen(_RELAY_MAX_CONNECTIONS)
     port = server.getsockname()[1]
+    slots = threading.BoundedSemaphore(_RELAY_MAX_CONNECTIONS)
+
+    def serve(client):
+        try:
+            _relay_connection(client, parsed.scheme, parsed.hostname,
+                              parsed.port, auth_header)
+        finally:
+            slots.release()
 
     def accept_loop():
         while True:
@@ -135,9 +301,12 @@ def _start_proxy_relay(proxy):
                 client, _ = server.accept()
             except OSError:
                 return
-            threading.Thread(target=_relay_connection,
-                             args=(client, parsed.hostname, parsed.port, auth_header),
-                             daemon=True).start()
+            if not slots.acquire(blocking=False):
+                _reject(client, b"503 Service Unavailable")
+                with contextlib.suppress(OSError):
+                    client.close()
+                continue
+            threading.Thread(target=serve, args=(client,), daemon=True).start()
 
     threading.Thread(target=accept_loop, daemon=True).start()
     return port
@@ -156,18 +325,19 @@ def _cloak_proxy_options(proxy):
             "bypass": "localhost,127.0.0.1,[::1]"}
 
 
-def _launch_cloak(url: str, *, headless: bool = True):
+def _launch_cloak(url: str, *, headless: bool = True, proxy: Optional[str] = None):
     """Use the SDK's public launcher; one persistent profile, no site rules."""
     from cloakbrowser import launch_persistent_context
 
-    proxy_options = _cloak_proxy_options(os.environ.get("REACH_BROWSER_PROXY"))
-
+    if proxy is None:
+        proxy = _consume_proxy_handoff()
+    proxy_options = _cloak_proxy_options(proxy)
 
     ctx = launch_persistent_context(
         str(browser.profile_dir()), headless=headless, locale="zh-CN",
         args=["--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={browser.CDP_PORT}"],
         extension_paths=[str(browser.extension_dir())],
-        proxy=proxy_options,
+        proxy=proxy_options, env=_browser_env(),
     )
     if not ctx.pages:
         ctx.new_page()
@@ -178,6 +348,7 @@ def watch(idle: Optional[float] = None, poll: float = 2.0, *, launch: Optional[s
           chrome: Optional[str] = None, cloak: bool = False, headless: bool = True) -> str:
     """Run until the browser is gone. Returns why it stopped."""
     idle = browser.IDLE_LIMIT if idle is None else idle
+    proxy = _consume_proxy_handoff() if launch is not None else None
     fd = browser._open_lock(browser.watcher_lock_path())
     proc = conn = ctx = bridge_proc = None
     try:
@@ -190,7 +361,7 @@ def watch(idle: Optional[float] = None, poll: float = 2.0, *, launch: Optional[s
             if browser.is_running():
                 return "a browser is already using the debugging port"
             if cloak:
-                ctx = _launch_cloak(launch, headless=headless)
+                ctx = _launch_cloak(launch, headless=headless, proxy=proxy)
             else:
                 proc, conn = _launch_with_pipe(chrome or browser.ensure_chrome(), "about:blank", headless=headless)
                 _load_extension(conn)

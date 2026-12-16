@@ -16,6 +16,7 @@ import platform
 import re
 import shutil
 import signal
+import ssl
 import socket
 import subprocess
 import sys
@@ -129,54 +130,155 @@ def _pem_certificates(bundle: str) -> list:
     return blocks
 
 
-def ensure_proxy_ca_trusted() -> None:
-    """Trust the host CA bundle (SSL_CERT_FILE) in Chromium's NSS database.
+def normalize_ca_fingerprint(value) -> Optional[str]:
+    """Normalize a SHA-256 certificate fingerprint; None for empty/"none".
 
-    Authenticated egress proxies on some hosts terminate TLS with a private
-    CA that curl/Python trust via SSL_CERT_FILE but Chromium does not, so
-    every page fails ERR_CERT_AUTHORITY_INVALID once the tunnel works.
-    Import that exact bundle into ~/.pki/nssdb instead of ignoring
-    certificate errors. No-op without a proxy, bundle, or certutil.
+    Raises ValueError for anything that is not 64 hex digits (colons and
+    spaces are allowed as separators, as certutil prints them).
     """
-    if not browser_proxy():
-        return
+    if value is None:
+        return None
+    text = re.sub(r"[:\s]", "", str(value)).strip().lower()
+    if text in ("", "none", "off", "false"):
+        return None
+    if not re.fullmatch(r"[0-9a-f]{64}", text):
+        raise ValueError("proxy CA fingerprint must be a SHA-256 fingerprint (64 hex digits)")
+    return text
+
+
+def proxy_ca_fingerprint() -> Optional[str]:
+    """Explicitly authorized proxy-CA fingerprint, or None (default).
+
+    Opt-in only, batch-1 style: `AGENT_REACH_PROXY_CA_SHA256` env var or
+    `agent-reach configure proxy-ca-sha256 <fingerprint>`. Without it no
+    CA is ever imported and behaviour matches upstream.
+    """
+    raw = os.environ.get("AGENT_REACH_PROXY_CA_SHA256", "").strip()
+    if not raw:
+        with contextlib.suppress(Exception):
+            from agent_reach.config import Config
+
+            raw = str(Config(read_only=True).get("proxy_ca_sha256") or "")
+    return normalize_ca_fingerprint(raw)
+
+
+def browser_home_dir() -> Path:
+    """Dedicated HOME for the browser process when a proxy CA is authorized.
+
+    Chromium reads its NSS trust database from $HOME/.pki/nssdb, so giving
+    the dedicated browser its own HOME keeps the imported CA out of the
+    user's general NSS database and other same-account programs. Deleting
+    this directory removes the trust again.
+    """
+    return browser_root() / "home"
+
+
+def _proxy_ca_nssdb() -> Path:
+    return browser_home_dir() / ".pki" / "nssdb"
+
+
+def _ca_error(message: str):
+    from .result import NEED_SETUP, ReachError
+
+    return ReachError(
+        NEED_SETUP, message,
+        hint="Check `agent-reach configure proxy-ca-sha256 <SHA-256 fingerprint>` "
+             "and SSL_CERT_FILE, or clear the opt-in with "
+             "`agent-reach configure proxy-ca-sha256 none`. Certificate errors "
+             "are never ignored instead.")
+
+
+def ensure_proxy_ca_trusted() -> bool:
+    """Import the one explicitly authorized proxy CA into the browser NSS db.
+
+    Default off: without a configured SHA-256 fingerprint nothing is
+    imported. With one, exactly the certificate in SSL_CERT_FILE whose
+    DER fingerprint matches is imported into the dedicated browser HOME's
+    NSS database (never the user's ~/.pki/nssdb), the import is verified
+    by reading the fingerprint back, and any failure raises instead of
+    silently continuing or ignoring certificate errors.
+    Returns True when a CA was imported/verified, False when not needed.
+    """
+    fingerprint = proxy_ca_fingerprint()
+    if fingerprint is None or not browser_proxy():
+        return False
     bundle_path = os.environ.get("SSL_CERT_FILE", "")
     certutil = shutil.which("certutil")
-    if not bundle_path or not certutil:
-        return
+    if not bundle_path:
+        raise _ca_error("proxy CA trust is authorized but SSL_CERT_FILE is not set")
+    if not certutil:
+        raise _ca_error("proxy CA trust is authorized but certutil is not available")
     try:
         bundle = Path(bundle_path).read_text("utf-8", "replace")
-    except OSError:
-        return
-    certificates = _pem_certificates(bundle)
-    if not certificates:
-        return
-    nssdb = home_dir() / ".pki" / "nssdb"
+    except OSError as exc:
+        raise _ca_error(f"proxy CA bundle could not be read: {exc.strerror or exc}") from None
+    match = None
+    for certificate in _pem_certificates(bundle):
+        try:
+            der = ssl.PEM_cert_to_DER_cert(certificate)
+        except ValueError:
+            continue
+        if hashlib.sha256(der).hexdigest() == fingerprint:
+            match = certificate
+            break
+    if match is None:
+        raise _ca_error("no certificate in SSL_CERT_FILE matches the authorized "
+                        "proxy CA fingerprint; nothing was imported")
+    nssdb = _proxy_ca_nssdb()
+    nickname = "reach-proxy-ca-" + fingerprint[:16]
     try:
         make_private_dir(nssdb)
         if not (nssdb / "cert9.db").exists():
-            subprocess.run([certutil, "-d", f"sql:{nssdb}", "-N", "--empty-password"],
-                           capture_output=True, timeout=15)
+            created = subprocess.run([certutil, "-d", f"sql:{nssdb}", "-N", "--empty-password"],
+                                     capture_output=True, timeout=15, text=True)
+            if created.returncode != 0:
+                raise _ca_error("could not create the dedicated browser NSS database")
         listed = subprocess.run([certutil, "-d", f"sql:{nssdb}", "-L"],
                                 capture_output=True, timeout=15, text=True)
-        existing = listed.stdout if listed.returncode == 0 else ""
-        for certificate in certificates:
-            nickname = "reach-ca-" + hashlib.sha256(certificate.encode()).hexdigest()[:16]
-            if nickname in existing:
-                continue
+        if listed.returncode != 0:
+            raise _ca_error("could not list the dedicated browser NSS database")
+        if nickname not in listed.stdout:
             with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as handle:
-                handle.write(certificate)
+                handle.write(match)
                 temp_path = handle.name
             try:
-                # Re-importing an existing nickname fails; that is fine.
-                subprocess.run([certutil, "-d", f"sql:{nssdb}", "-A", "-t", "C,,",
-                                "-n", nickname, "-i", temp_path],
-                               capture_output=True, timeout=15)
+                imported = subprocess.run(
+                    [certutil, "-d", f"sql:{nssdb}", "-A", "-t", "C,,",
+                     "-n", nickname, "-i", temp_path],
+                    capture_output=True, timeout=15, text=True)
             finally:
                 with contextlib.suppress(OSError):
                     os.unlink(temp_path)
-    except (OSError, subprocess.TimeoutExpired):
-        return
+            if imported.returncode != 0:
+                raise _ca_error("certutil refused to import the authorized proxy CA")
+        shown = subprocess.run([certutil, "-d", f"sql:{nssdb}", "-L", "-n", nickname],
+                               capture_output=True, timeout=15, text=True)
+        actual = normalize_ca_fingerprint(
+            (re.search(r"Fingerprint \(SHA-256\):\s*([0-9A-Fa-f:]+)", shown.stdout or "") or [None, ""])[1]
+        ) if shown.returncode == 0 else None
+        if actual != fingerprint:
+            raise _ca_error("imported proxy CA fingerprint could not be verified; "
+                            "remove the dedicated browser home and retry")
+    except subprocess.TimeoutExpired:
+        raise _ca_error("certutil timed out while importing the authorized proxy CA") from None
+    return True
+
+
+def remove_proxy_ca_trusted() -> bool:
+    """Remove the authorized proxy CA from the dedicated NSS db, if present."""
+    certutil = shutil.which("certutil")
+    nssdb = _proxy_ca_nssdb()
+    if not certutil or not (nssdb / "cert9.db").exists():
+        return False
+    listed = subprocess.run([certutil, "-d", f"sql:{nssdb}", "-L"],
+                            capture_output=True, timeout=15, text=True)
+    removed = False
+    for nickname in re.findall(r"^(reach-proxy-ca-[0-9a-f]+)\s", listed.stdout or "", re.M):
+        result = subprocess.run([certutil, "-d", f"sql:{nssdb}", "-D", "-n", nickname],
+                                capture_output=True, timeout=15)
+        removed = removed or result.returncode == 0
+    return removed
+
 
 def browser_root() -> Path:
     return home_dir() / ".agent-reach" / "browser"
@@ -486,7 +588,7 @@ def chrome_argv(exe: str, url: str, *, pipe: bool, headless: bool = True) -> Lis
     proxy = browser_proxy()
     if proxy:
         # Chrome flags cannot carry proxy credentials; pass only scheme/host/port.
-        # The CloakBrowser path receives the full value via REACH_BROWSER_PROXY.
+        # The CloakBrowser path receives the full value via a 0600 handoff file.
         parsed = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
         if parsed.hostname and parsed.port:
             host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
@@ -590,6 +692,50 @@ def _detach_kwargs() -> dict:
     return {"cwd": str(root), "start_new_session": True}
 
 
+
+_PROXY_ENV_ALL = _PROXY_ENV_VARS + ("REACH_BROWSER_PROXY",)
+
+
+def _watcher_env() -> dict:
+    """Environment for the watcher/browser processes, proxy credentials removed.
+
+    The authenticated proxy URI is handed over through a one-shot 0600 file
+    (see `_write_proxy_handoff`) instead of the process environment, where
+    any same-account process could read it. The authorized CA fingerprint
+    is not a secret and travels as a plain variable so the watcher can
+    give the browser its dedicated HOME.
+    """
+    env = {k: v for k, v in os.environ.items() if k not in _PROXY_ENV_ALL}
+    env["PYTHONPATH"] = str(Path(__file__).parents[2])
+    env["CLOAKBROWSER_AUTO_UPDATE"] = "false"
+    env["REACH_BROWSER_PORT"] = str(CDP_PORT)
+    env["CLOAKBROWSER_CACHE_DIR"] = str(browser_root().parent / "cloak-binaries")
+    fingerprint = proxy_ca_fingerprint()
+    if fingerprint:
+        env["REACH_BROWSER_CA_SHA256"] = fingerprint
+    else:
+        env.pop("REACH_BROWSER_CA_SHA256", None)
+    return env
+
+
+def _write_proxy_handoff(proxy: str) -> Optional[Path]:
+    """Write the proxy URI to a one-shot 0600 file for the watcher to consume."""
+    if not proxy:
+        return None
+    make_private_dir(browser_root())
+    fd, name = tempfile.mkstemp(prefix=".proxy-handoff-", dir=browser_root())
+    try:
+        if sys.platform != "win32" and hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(proxy)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(name)
+        raise
+    return Path(name)
+
+
 def _launch(url: str, *, headless: bool = True) -> None:
     """Start the dedicated browser. Caller holds start_lock().
 
@@ -626,17 +772,17 @@ def _launch(url: str, *, headless: bool = True) -> None:
                      | getattr(os, "O_NOFOLLOW", 0), 0o600)
     if sys.platform != "win32" and hasattr(os, "fchmod"):
         os.fchmod(log_fd, 0o600)
+    _launch_env = _watcher_env()
+    _handoff = _write_proxy_handoff(browser_proxy())
+    if _handoff is not None:
+        _launch_env["REACH_BROWSER_PROXY_FILE"] = str(_handoff)
     with os.fdopen(log_fd, "wb") as log:
         proc = subprocess.Popen(
             [_load_state().get("launcher_python") or sys.executable, "-m", "agent_reach.runtime.browser_watcher",
              "--launch", url, "--chrome", exe, *(["--cloak"] if _load_state().get("backend") == "cloakbrowser" else []),
              *([] if headless else ["--headed"])],
             stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-            env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[2]),
-                 "CLOAKBROWSER_AUTO_UPDATE": "false",
-                 "REACH_BROWSER_PROXY": browser_proxy(),
-                 "REACH_BROWSER_PORT": str(CDP_PORT),
-                 "CLOAKBROWSER_CACHE_DIR": str(browser_root().parent / "cloak-binaries")}, **_detach_kwargs(),
+            env=_launch_env, **_detach_kwargs(),
         )
     if not wait_for(lambda: is_running() or proc.poll() is not None, START_WAIT, interval=0.2) or not is_running():
         tail = ""

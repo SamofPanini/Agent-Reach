@@ -77,3 +77,40 @@ in our release notes unless anonymity is requested.
   Xiaoyuzhou transcription sends audio to Groq when a key is configured.
   Do not use these channels for sensitive topics until backend choice /
   explicit opt-in lands.
+
+## Proxy CA trust and auth relay (fork hardening, batch 2)
+
+- **No CA is imported by default.** If your egress proxy terminates TLS
+  with a private CA, authorize exactly one certificate by SHA-256
+  fingerprint: `agent-reach configure proxy-ca-sha256 <fingerprint>`
+  (or `AGENT_REACH_PROXY_CA_SHA256`). Only the matching certificate from
+  `SSL_CERT_FILE` is imported, into the dedicated browser's own HOME
+  (`~/.agent-reach/browser/home/.pki/nssdb`), never the user's general
+  `~/.pki/nssdb`; the import is verified by reading the fingerprint
+  back, and any failure aborts the browser launch with an explicit
+  error. Certificate errors are never ignored instead. Clear the
+  opt-in and remove the imported certificate with
+  `agent-reach configure proxy-ca-sha256 none`, or delete
+  `~/.agent-reach/browser/home` entirely.
+- **Authenticated proxies go through a loopback relay** owned by the
+  browser watcher: the browser connects to `127.0.0.1` on a random port
+  without credentials, and only the relay adds `Proxy-Authorization`.
+  Credentials are handed to the watcher through a one-shot 0600 file
+  (deleted on read), never via process arguments or environment, and
+  are stripped from the watcher/browser environment. The relay accepts
+  `CONNECT` to ports 80/443/8080/8443 only, caps concurrent
+  connections, and applies handshake/connect/idle timeouts. It lives
+  only as long as the browser session.
+- **Upstream protocol rules:** an `https` proxy is reached over
+  verified TLS (system roots plus `SSL_CERT_FILE` when set). Basic
+  credentials over cleartext `http` are refused when the upstream
+  resolves to a public address; loopback/private/link-local egress
+  proxies remain usable, and that hop is still cleartext on the local
+  network — prefer an https proxy where possible. Authenticated
+  proxies of other schemes (e.g. SOCKS) are refused explicitly rather
+  than silently dropping their credentials.
+- **Residual risk:** any same-account local process that finds the
+  relay's random loopback port while the browser session lives can use
+  it as a CONNECT proxy (it cannot read the credentials from it). The
+  relay is a local auth gateway for one browser, not an isolation
+  boundary against same-account processes.
