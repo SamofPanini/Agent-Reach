@@ -222,12 +222,13 @@ def test_our_singleton_is_upgraded_by_update(env):
 # ── add: missing prerequisites are installed ──
 
 
-def test_add_installs_missing_prerequisite_privately(env):
-    out = manage.add("needy")
-    assert out["added"] is True and env["installs"] == ["ffmpeg"]
-    assert tools.ffmpeg_path() == str(tools._private_bin(tools.TOOLS["ffmpeg"], "ffmpeg"))
-    assert state.load()["tools"]["ffmpeg"] == {"owner": "agent-reach", "scope": "private", "version": "1.2.3"}
-    assert "needy" in state.load()["channels"]
+def test_missing_ffmpeg_is_an_error_not_a_download(env):
+    # ffmpeg is a system prerequisite; Agent Reach never downloads a binary.
+    with pytest.raises(ReachError) as caught:
+        manage.add("needy")
+    assert caught.value.code == "NEED_SETUP"
+    assert "does not download" in caught.value.message
+    assert env["installs"] == []
 
 
 def test_system_prerequisite_is_used_not_installed(env):
@@ -564,7 +565,7 @@ def test_setup_adds_default_channels_and_survives_a_failing_install(env, monkeyp
     assert capabilities["broken"]["reach_status"] == "needs_setup"
     assert capabilities["site"]["authentication"]["when"] == "only_if_required"
     assert capabilities["web"]["verified_actions"] == [], "installation is not a live acceptance"
-    assert result["skill"]["installed"] is True
+    assert result["skill"]["installed"] is False and result["skill"]["skipped"] is True
     assert env["calls"] == [], "setup opens no login window"
     report = result['installation_report']
     assert report['markdown'] == (state.root() / 'installation-report.md').read_text(encoding='utf-8')

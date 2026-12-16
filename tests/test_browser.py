@@ -38,22 +38,34 @@ def test_domain_match_is_exact_or_subdomain():
     assert not cdp.domain_matches("notreddit.com", "reddit.com")
 
 
-def test_extension_installs_at_a_stable_path_and_refreshes_only_on_new_release(home, monkeypatch, tmp_path):
+def test_extension_installs_only_the_pinned_release_with_matching_hash(home, monkeypatch, tmp_path):
+    import hashlib
+
     manifest = lambda v: (json.dumps({"manifest_version": 3, "version": v}), 0o644)  # noqa: E731
     v1 = _zip(tmp_path / "v1.zip", {"manifest.json": manifest("1.0.1"), "dist/background.js": ("//", 0o644)})
-    v2 = _zip(tmp_path / "v2.zip", {"manifest.json": manifest("1.0.2")})
-    release = {"assets": [{"name": "opencli-extension-v1.0.1.zip", "browser_download_url": "u1"}]}
-    _fake_downloads(monkeypatch, {browser.OPENCLI_RELEASE_API: release}, {"u1": v1, "u2": v2})
+    monkeypatch.setattr(browser, "OPENCLI_EXTENSION_ASSET", "opencli-extension-v1.0.1.zip")
+    monkeypatch.setattr(browser, "OPENCLI_EXTENSION_VERSION", "1.0.1")
+    monkeypatch.setattr(browser, "OPENCLI_EXTENSION_SHA256", hashlib.sha256(v1.read_bytes()).hexdigest())
+    release = {"assets": [{"name": "opencli-extension-v1.0.1.zip", "browser_download_url": "u1"},
+                          {"name": "opencli-extension-v9.9.9.zip", "browser_download_url": "u2"}]}
+    _fake_downloads(monkeypatch, {browser.OPENCLI_RELEASE_API: release}, {"u1": v1})
 
     assert browser.refresh_extension() == {"version": "1.0.1", "updated": True}
     assert (browser.extension_dir() / "dist" / "background.js").is_file()
     assert browser.refresh_extension() == {"version": "1.0.1", "updated": False}
+    # Even an explicit upgrade never floats past the pin.
+    assert browser.refresh_extension(upgrade=True) == {"version": "1.0.1", "updated": False}
+    assert browser._load_state()["extension_version"] == "1.0.1"
 
-    release["assets"] = [{"name": "opencli-extension-v1.0.2.zip", "browser_download_url": "u2"}]
-    assert browser.refresh_extension() == {"version": "1.0.1", "updated": False}
-    assert browser.refresh_extension(upgrade=True) == {"version": "1.0.2", "updated": True}
-    assert browser.extension_version() == "1.0.2"
-    assert browser._load_state()["extension_version"] == "1.0.2"
+
+def test_extension_refuses_a_checksum_mismatch(home, monkeypatch, tmp_path):
+    manifest = (json.dumps({"manifest_version": 3, "version": browser.OPENCLI_EXTENSION_VERSION}), 0o644)
+    bad = _zip(tmp_path / "bad.zip", {"manifest.json": manifest})
+    release = {"assets": [{"name": browser.OPENCLI_EXTENSION_ASSET, "browser_download_url": "u1"}]}
+    _fake_downloads(monkeypatch, {browser.OPENCLI_RELEASE_API: release}, {"u1": bad})
+    with pytest.raises(Exception, match="checksum"):
+        browser.refresh_extension()
+    assert browser.extension_version() is None
 
 
 def test_extension_refresh_offline_keeps_the_current_copy(home, monkeypatch):

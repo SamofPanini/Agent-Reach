@@ -48,12 +48,34 @@ def _parse_target(target: str):
     return owner, repo, int(number) if number else None
 
 
+def _env_token_allowed() -> bool:
+    """Reading GH_TOKEN/GITHUB_TOKEN from the environment is opt-in.
+
+    A token the user explicitly stored via `agent-reach configure
+    github-token` is always used; ambient environment tokens are not,
+    unless AGENT_REACH_GITHUB_USE_ENV_TOKEN=1 or the
+    `github_use_env_token` config key is true.
+    """
+    if os.environ.get("AGENT_REACH_GITHUB_USE_ENV_TOKEN", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    try:
+        from agent_reach.config import Config
+
+        return Config(read_only=True).data.get("github_use_env_token") is True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _gh_get(path: str, timeout: float, accept: str = "application/vnd.github+json") -> bytes:
+    env = dict(_GH_READ_ONLY_ENV)
+    if not _env_token_allowed():
+        # Do not let gh pick up ambient tokens; its own stored login still works.
+        env.update({"GH_TOKEN": None, "GITHUB_TOKEN": None})
     try:
         out = run_cmd(
             ["gh", "api", "-H", f"Accept: {accept}", path],
             timeout=timeout,
-            env=_GH_READ_ONLY_ENV,
+            env=env,
         )
     except CommandFailed as exc:
         err = exc.stderr.lower()
@@ -69,11 +91,12 @@ def _gh_get(path: str, timeout: float, accept: str = "application/vnd.github+jso
 
 def _api_get(path: str, timeout: float, accept: str = "application/vnd.github+json") -> bytes:
     headers = {"Accept": accept, "User-Agent": "agent-reach"}
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if not token:
-        from agent_reach.config import Config
+    from agent_reach.config import Config
 
-        token = Config(read_only=True).get("github_token")
+    # Explicitly configured token wins; environment tokens need opt-in.
+    token = Config(read_only=True).data.get("github_token")
+    if not token and _env_token_allowed():
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
     try:

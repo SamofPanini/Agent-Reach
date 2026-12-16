@@ -414,6 +414,18 @@ def native_agents() -> Dict[str, tuple]:
 
 
 def skill_dir() -> Path:
+    """Real skill copy location; overridable via AGENT_REACH_SKILL_DIR or the
+    `skill_dir` config key (the folder that will contain SKILL.md)."""
+    override = os.environ.get("AGENT_REACH_SKILL_DIR", "").strip()
+    if not override:
+        try:
+            from agent_reach.config import Config
+
+            override = str(Config(read_only=True).data.get("skill_dir") or "").strip()
+        except Exception:  # noqa: BLE001
+            override = ""
+    if override:
+        return Path(override).expanduser()
     return home_dir() / ".agents" / "skills" / SKILL_NAME
 
 
@@ -706,8 +718,13 @@ def _optional_entry(c) -> dict:
     return {"channel": c.name, "level": c.level, "add": f"agent-reach add {c.name}", "needs": needs}
 
 
-def setup() -> dict:
-    """Add the default channels (except ones the user removed) and place the skill."""
+def setup(*, install_skill: bool = False) -> dict:
+    """Add the default channels (except ones the user removed).
+
+    Writing the agent skill into ~/.agents/skills and other agents' skills
+    folders is opt-in (`install_skill=True`, CLI `setup --install-skill`);
+    by default setup touches no agent configuration directories.
+    """
     if not state.exists() and (state.root() / "config.yaml").exists():
         migrate()
     if not state.exists():
@@ -719,7 +736,8 @@ def setup() -> dict:
     if state.load()["tools"].get("mcporter", {}).get("owner") == tools.OURS:
         tools.remove_private("mcporter")  # retired LinkedIn MCP transport, only our private copy
     state.mutate(lambda saved: [saved.pop(key, None) for key in ("reuse_sources", "ask_pending", "pending")])
-    skill = place_skill()
+    skill = place_skill() if install_skill else {**skill_status(), "skipped": True,
+                                                  "hint": "run `agent-reach setup --install-skill` to install the agent skill"}
     data = state.load()
     defaults = [c for c in _channels() if c.level == "default" and is_added(c, data)]
     added = []
@@ -831,9 +849,10 @@ def _ordered_tools(names) -> List[str]:
     return out
 
 
-def sync() -> dict:
+def sync(*, install_skill: bool = False) -> dict:
     """Bring every added channel's tools to their latest allowed version, prune unused
-    tools, drop channels this version no longer has, refresh the skill.
+    tools, drop channels this version no longer has, and refresh the skill only
+    when it is already installed or `install_skill` is set.
 
     `user_actions` are plain sentences for what the user must do now.
     """
@@ -873,8 +892,9 @@ def sync() -> dict:
             actions.append(f"The user needs to log in to {c.name} again: run `agent-reach login {c.name}`.")
     old_copies = _cleanup_old_copies()
     actions += _old_copy_actions(old_copies)
+    skill = place_skill() if (install_skill or skill_status()["installed"]) else {**skill_status(), "skipped": True}
     return {"version": __version__, "tools": synced, "problems": problems, "removed_tools": _prune(state.load()),
-            "dropped_channels": dropped, "user_actions": actions, "skill": place_skill(), "migration": migration,
+            "dropped_channels": dropped, "user_actions": actions, "skill": skill, "migration": migration,
             "old_copies": old_copies}
 
 
@@ -1013,6 +1033,10 @@ def uninstall(dry_run: bool = False) -> dict:
 
 CONFIG_KEYS = {"groq-key": "groq_api_key", "openai-key": "openai_api_key", "proxy": "proxy", "github-token": "github_token",
                "browser-port": "browser_port",
+               # Opt-ins (comma-separated channel names / "true" / path):
+               "session-reuse-sites": "session_reuse_sites",
+               "github-use-env-token": "github_use_env_token",
+               "skill-dir": "skill_dir",
 }
 
 
@@ -1030,5 +1054,11 @@ def configure(key: str, value: str) -> dict:
 
         if browser.watcher_running():  # our browser on the old port; it reopens on the new one when next used
             browser.stop()
-    Config().set(CONFIG_KEYS[key], int(value) if key == "browser-port" else value)
+    if key == "github-use-env-token":
+        parsed = value.strip().lower() in ("1", "true", "yes")
+    elif key == "browser-port":
+        parsed = int(value)
+    else:
+        parsed = value
+    Config().set(CONFIG_KEYS[key], parsed)
     return {"key": key, "saved": True}

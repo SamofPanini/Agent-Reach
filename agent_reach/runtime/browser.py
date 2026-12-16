@@ -9,6 +9,7 @@ and closes it after 600 seconds without use. Website adapters stay upstream.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import platform
@@ -32,6 +33,7 @@ from agent_reach.utils.paths import (
     home_dir,
     make_private_dir,
     read_small_text_no_follow,
+    tighten_private_tree,
 )
 from agent_reach.utils.process import windows_hidden_kwargs
 
@@ -69,8 +71,14 @@ _LOCK_WAIT = START_WAIT + 30.0
 #: How long Windows setup waits for the user to add the extension from the Web Store.
 _STORE_WAIT = 180.0
 
-OPENCLI_RELEASE_API = "https://api.github.com/repos/jackwener/OpenCLI/releases/latest"
-_EXTENSION_ASSET_RE = re.compile(r"^opencli-extension-.*\.zip$")
+# The OpenCLI extension is pinned: exact release tag, asset name and SHA-256.
+# Hash source: GitHub release asset `digest` for v2.1.0, read 2026-12-16.
+# Bump all three together in a reviewed release; never float to "latest".
+OPENCLI_RELEASE_TAG = "v2.1.0"
+OPENCLI_EXTENSION_ASSET = "opencli-extension-v1.0.28.zip"
+OPENCLI_EXTENSION_VERSION = "1.0.28"
+OPENCLI_EXTENSION_SHA256 = "804aca7a1ea7e80f301ee985b7029c24a1a0a741d1953ccf263db88bc15c2902"
+OPENCLI_RELEASE_API = f"https://api.github.com/repos/jackwener/OpenCLI/releases/tags/{OPENCLI_RELEASE_TAG}"
 _USER_AGENT = "agent-reach"
 
 
@@ -144,7 +152,11 @@ def touch() -> None:
     path = _last_used_path()
     # Create-if-missing without a rename: concurrent callers on Windows cannot replace a file another one holds.
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    os.close(fd)
+    try:
+        if sys.platform != "win32" and hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)  # tighten a pre-existing loose file too
+    finally:
+        os.close(fd)
     os.utime(path)
 
 
@@ -197,7 +209,10 @@ def _open_lock(path: Path) -> int:
     make_private_dir(path.parent)
     ledger.remember_path(path, "browser lock")
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    return os.open(path, flags, 0o600)
+    fd = os.open(path, flags, 0o600)
+    if sys.platform != "win32" and hasattr(os, "fchmod"):
+        os.fchmod(fd, 0o600)
+    return fd
 
 
 def try_lock(fd: int) -> bool:
@@ -391,8 +406,9 @@ def extension_version() -> Optional[str]:
 
 
 def refresh_extension(*, upgrade: bool = False) -> dict:
-    """Install or update the OpenCLI extension from the latest OpenCLI release.
+    """Install the pinned OpenCLI extension release (see OPENCLI_* constants).
 
+    The downloaded zip must match the pinned SHA-256 or it is refused.
     Keeps the current copy when GitHub is unreachable; raises only if there is none.
     Returns {"version", "updated"}. A running browser is closed before files change.
     """
@@ -403,7 +419,7 @@ def refresh_extension(*, upgrade: bool = False) -> dict:
         return {"version": current, "updated": False}
     try:
         release = json.loads(_fetch(OPENCLI_RELEASE_API))
-        asset = next(a for a in release.get("assets", []) if _EXTENSION_ASSET_RE.match(a.get("name", "")))
+        asset = next(a for a in release.get("assets", []) if a.get("name") == OPENCLI_EXTENSION_ASSET)
     except Exception as exc:  # noqa: BLE001
         if current:
             return {"version": current, "updated": False}
@@ -418,6 +434,9 @@ def refresh_extension(*, upgrade: bool = False) -> dict:
     try:
         archive = work / "extension.zip"
         _download(asset["browser_download_url"], archive)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        if digest != OPENCLI_EXTENSION_SHA256:
+            raise ValueError(f"extension checksum mismatch: got {digest}, pinned {OPENCLI_EXTENSION_SHA256}")
         unpacked = work / "unpacked"
         unpacked.mkdir()
         _unzip(archive, unpacked)
@@ -425,6 +444,8 @@ def refresh_extension(*, upgrade: bool = False) -> dict:
         if manifest is None:
             raise ValueError("no manifest.json in the extension zip")
         version = json.loads(manifest.read_text("utf-8")).get("version")
+        if version != OPENCLI_EXTENSION_VERSION:
+            raise ValueError(f"extension version {version} != pinned {OPENCLI_EXTENSION_VERSION}")
         if current and version == current:
             update_state(extension_asset=asset["name"], extension_version=version)
             return {"version": version, "updated": False}
@@ -432,6 +453,7 @@ def refresh_extension(*, upgrade: bool = False) -> dict:
             stop()  # never swap files under a running extension; the next launch loads the new one
         shutil.rmtree(extension_dir(), ignore_errors=True)
         os.replace(manifest.parent, extension_dir())
+        tighten_private_tree(extension_dir())
     except ReachError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -494,7 +516,11 @@ def _launch(url: str, *, headless: bool = True) -> None:
         with contextlib.suppress(ReachError):
             refresh_extension()  # offline: open without it; the OpenCLI wait reports the problem
     # A watcher still exiting from the last browser holds its lock for a moment; the new one waits for it.
-    with open(watcher_log_path(), "wb") as log:
+    log_fd = os.open(watcher_log_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                     | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    if sys.platform != "win32" and hasattr(os, "fchmod"):
+        os.fchmod(log_fd, 0o600)
+    with os.fdopen(log_fd, "wb") as log:
         proc = subprocess.Popen(
             [_load_state().get("launcher_python") or sys.executable, "-m", "agent_reach.runtime.browser_watcher",
              "--launch", url, "--chrome", exe, *(["--cloak"] if _load_state().get("backend") == "cloakbrowser" else []),

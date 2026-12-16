@@ -134,13 +134,14 @@ def test_login_failure_names_the_upstream_qr_bug(credential, capsys):
 
 
 def test_reuse_browser_session_writes_the_official_credential(monkeypatch):
+    monkeypatch.setenv('AGENT_REACH_SESSION_REUSE_SITES', 'bilibili')
     from agent_reach.runtime import session_reuse
 
     root = sessions.session_dir("bili-cli") / ".bilibili-cli"
     root.mkdir(parents=True, exist_ok=True)
     (root / "credential.json").write_text('{"sessdata":""}', encoding="utf-8")
     monkeypatch.setattr(session_reuse, "_source_cookies",
-                        lambda channel, domains: ([{"name": "SESSDATA", "value": "abc"}], "chrome"))
+                        lambda channel, domains, **k: ([{"name": "SESSDATA", "value": "abc"}], "chrome"))
     monkeypatch.setattr(tools, "resolve", lambda name: r"C:\fake\bili.exe")
     monkeypatch.setattr(bilibili, "session_env", lambda session: {})
     monkeypatch.setattr(bilibili, "run_cmd", lambda cmd, **kwargs: (
@@ -154,7 +155,7 @@ def test_reuse_browser_session_writes_the_official_credential(monkeypatch):
 def test_reuse_browser_session_stays_quiet_without_a_connected_source(monkeypatch):
     from agent_reach.runtime import session_reuse
 
-    monkeypatch.setattr(session_reuse, "_source_cookies", lambda channel, domains: ([], "saved-profile"))
+    monkeypatch.setattr(session_reuse, "_source_cookies", lambda channel, domains, **k: ([], "saved-profile"))
     monkeypatch.setattr(bilibili, "run_cmd", lambda cmd, **kwargs: pytest.fail("must not run the writer"))
     assert bilibili.reuse_browser_session(5) is False
 

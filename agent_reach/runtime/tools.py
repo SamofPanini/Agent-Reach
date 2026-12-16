@@ -50,22 +50,39 @@ class Tool:
     tested: str = ""                # reproducible default for newly installed tools
     needs: Tuple[str, ...] = ()     # tools that must be installed first
     dep_caps: Tuple[Tuple[str, str], ...] = ()  # (dependency, first bad version) that `tested` cannot use
+    dep_pins: Tuple[str, ...] = ()  # exact transitive pins ("name==version") for reproducible installs
 
 
 TOOLS: Dict[str, Tool] = {
     t.name: t
     for t in (
         # cloakbrowser 0.6.3 imports playwright._impl._js_handle, which playwright 1.65 removed.
+        # Transitive pins captured from the tested isolated install (2026-12-16);
+        # update them together with `tested`, never by floating to latest.
         Tool("cloakbrowser", "pip", "cloakbrowser", ("cloakbrowser",), tested="0.6.3",
-             dep_caps=(("playwright", "1.65.0"),)),
-        Tool("bili-cli", "pip", "bilibili-cli", ("bili",), tested="0.6.2"),
+             dep_caps=(("playwright", "1.65.0"),),
+             dep_pins=("anyio==4.16.0", "certifi==2026.11.20", "cffi==2.1.1", "cryptography==51.0.1", 
+                       "greenlet==3.5.6", "h11==0.16.0", "httpcore==1.0.9", "httpx==0.29.0", "idna==3.22", 
+                       "playwright==1.64.1", "pycparser==3.12", "pyee==14.0.0", "typing-extensions==4.16.0",)),
+        Tool("bili-cli", "pip", "bilibili-cli", ("bili",), tested="0.6.2",
+             dep_pins=("aiohappyeyeballs==2.7.1", "aiohttp==3.14.5", "aiosignal==1.4.0", 
+                       "apscheduler==3.11.3", "attrs==26.1.0", "beautifulsoup4==4.15.0", 
+                       "bilibili-api-python==17.4.2", "brotli==1.2.1", "browser-cookie3==0.20.1", 
+                       "click==8.5.1", "colorama==0.4.6", "frozenlist==1.8.0", "idna==3.22", 
+                       "jeepney==0.9.0", "lxml==6.2.1", "lz4==4.4.5", "markdown-it-py==4.3.0", 
+                       "mdurl==0.1.2", "multidict==7.3.0", "pillow==13.0.0", "propcache==0.5.4", 
+                       "pycryptodomex==3.24.2", "pygments==2.21.0", "pyjwt==2.15.1", "pyyaml==6.0.5", 
+                       "qrcode==8.3", "qrcode-terminal==0.8", "rich==15.0.0", "soupsieve==4.1.5", 
+                       "typing-extensions==4.16.0", "tzlocal==5.4.5", "yarl==1.25.1",)),
         Tool(
             "boss-agent-cli", "pip",
             "boss-agent-cli @ https://github.com/can4hou6joeng4/boss-agent-cli/archive/4c991b77086a203173bf08a4cb64a23af6514fe6.zip",
             ("boss",),
         ),
         Tool("opencli", "npm", "@jackwener/opencli", ("opencli",), singleton=True, floor="1.8.7", exclude=("1.8.8",), tested="2.0.3", needs=("node",)),
-        Tool("ffmpeg", "ffmpeg", "imageio-ffmpeg", ("ffmpeg",)),
+        # ffmpeg is a system prerequisite only: we never download a binary
+        # (previously via unpinned imageio-ffmpeg). Missing ffmpeg is an error.
+        Tool("ffmpeg", "ffmpeg", "", ("ffmpeg",)),
         Tool("node", "node", "", ("node", "npm", "npx")),
         Tool("uv", "uv", "", ("uv", "uvx")),
         Tool("chrome", "chrome", "", ()),
@@ -331,18 +348,9 @@ def _install_pip(tool: Tool) -> None:
     if not py.is_file():
         _run([sys.executable, "-m", "venv", str(venv)], stage=f"{tool.name}:venv")
     caps = [f"{dist}<{bad}" for dist, bad in tool.dep_caps]
-    _run([str(py), "-m", "pip", "install", "--quiet", "--disable-pip-version-check", install_spec(tool), *caps],
+    _run([str(py), "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+          install_spec(tool), *caps, *tool.dep_pins],
          stage=f"{tool.name}:pip_packages")
-    if tool.kind == "ffmpeg":
-        exe = _run([str(py), "-c", "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"]).strip()
-        link = _private_bin(tool, "ffmpeg")
-        link.parent.mkdir(parents=True, exist_ok=True)
-        if link.exists() or link.is_symlink():
-            link.unlink()
-        try:
-            link.symlink_to(exe)
-        except (OSError, NotImplementedError):
-            shutil.copy2(exe, link)
 
 
 def _npm_cmd() -> str:
@@ -531,6 +539,9 @@ def ensure(name: str, *, allow_upgrade: bool = False, upgrade: bool = False) -> 
     private_ok = all(_private_bin(tool, c).exists() for c in tool.commands)
     if tool.kind in ("node", "uv", "ffmpeg") and not private_ok and all(shutil.which(c) for c in tool.commands):
         return {"tool": name, "owner": "system", "scope": "system", "version": None}
+    if tool.kind == "ffmpeg" and not private_ok:
+        raise ReachError(NEED_SETUP, "ffmpeg is not installed and Agent Reach does not download it",
+                         hint="Install ffmpeg with your system package manager, then rerun setup.")
     pinned_mismatch = False
     if private_ok and tool.name == "boss-agent-cli":
         venv = tool_dir(tool.name) / "venv"
@@ -547,6 +558,12 @@ def ensure(name: str, *, allow_upgrade: bool = False, upgrade: bool = False) -> 
     # reinstalling repairs it (e.g. `browser setup --retry-cloak`).
     bad_dep = private_ok and any(
         _version_tuple(_pip_version(tool, dist) or "0.0.0") >= _version_tuple(bad) for dist, bad in tool.dep_caps)
+    # A pin absent on this platform (environment marker / no wheel) is not a
+    # mismatch; a present-but-different version means the venv drifted.
+    pin_mismatch = private_ok and any(
+        (v := _pip_version(tool, pin.split("==")[0])) is not None and v != pin.split("==")[1]
+        for pin in tool.dep_pins)
+    bad_dep = bad_dep or pin_mismatch
     if not private_ok or not ours or upgrade or pinned_mismatch or bad_dep:
         _install(tool)
     elif entry.get("version"):
