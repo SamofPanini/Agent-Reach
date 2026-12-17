@@ -256,10 +256,14 @@ in our release notes unless anonymity is requested.
   are overwritten. It does not install the skill into new directories;
   that stays opt-in via `setup --install-skill` / `skill link`, and a
   directory unlinked with `skill unlink` is not written again.
-- **Residual risk — the browser debug port has no authentication.** The
-  dedicated browser is launched with
+- **Residual risk — the browser debug port has no authentication.** Which
+  backends expose it differs: the default CloakBrowser backend and the
+  Windows system-Chrome fallback launch with
   `--remote-debugging-address=127.0.0.1 --remote-debugging-port <port>`
-  (default 9222, configurable via `configure browser-port`). The Chrome
+  (default 9222, configurable via `configure browser-port`); the POSIX
+  system-Chrome fallback instead uses `--remote-debugging-pipe`, which
+  has no listening port. The port description below applies only to the
+  port-based backends, not to every backend. The Chrome
   DevTools Protocol on that port requires no credentials: any process on
   the same machine (same network namespace) that connects while the
   browser session lives can fully control the dedicated browser and read

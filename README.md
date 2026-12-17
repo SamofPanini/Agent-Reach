@@ -122,10 +122,10 @@ agent-reach read https://www.v2ex.com/t/123   # 按链接自动选渠道
 把这句话发给你的 Agent：
 
 ```
-帮我安装 Agent Reach：https://raw.githubusercontent.com/Panniantong/Agent-Reach/main/docs/install.md
+帮我安装 Agent Reach（加固 fork）：https://raw.githubusercontent.com/SamofPanini/Agent-Reach/main/docs/install.md
 ```
 
-无论是安装还是升级，都只需要这一条命令就行了。
+这是 SamofPanini 的加固 fork（默认不复制 Cookie、token opt-in、update 不装回上游）；上游原版在 Panniantong/Agent-Reach，按上游文档安装会装到未加固的上游版。
 
 剩下的 Agent 自己做完。过程中你可能会被问到：
 
@@ -133,7 +133,7 @@ agent-reach read https://www.v2ex.com/t/123   # 按链接自动选渠道
 - **装 uv**：uv 是一个安装命令行程序的小工具，不需要管理员密码。电脑上没有的话 Agent 会先装它，会跟你说一声。
 - **要不要加可选渠道**：装完后 Agent 会告诉你哪些已经能用（B站、V2EX、GitHub、YouTube、网页），以及还能加哪些。你选了再加，也可以以后随时说"帮我加上小红书"，一条命令就装好。
 
-关于登录：部分平台会直接复用你电脑上已有的登录。想换成某个特定账号（比如小号），跟 Agent 说一声就行。Agent 从不替你登录，也不会要你的密码。
+关于登录：本 fork 默认不复制你电脑上已有的登录 Cookie，需逐站显式授权才复用。Agent 从不替你登录，也不会要你的密码。
 
 > ⚠️ PyPI 上叫 `agent-reach` 的包不是本项目，请勿从 PyPI 安装，只用 install.md 里的 GitHub 地址。
 
@@ -150,7 +150,7 @@ Agent Reach 装的所有东西（各渠道的工具、登录、设置）都放�
 | "看看 Agent Reach 状态" | 告诉你每个渠道现在能不能用，哪些是上次还好、现在坏了 |
 | "加上小红书" / "去掉小红书" | 开启并装好它需要的一切 / 关掉它，清掉它的登录和专用工具 |
 | "小红书登录过期了" / "换个账号" / "退出登录" | 打开登录窗口，由你本人登录 / 清掉这个网站的登录 |
-| "升级 Agent Reach" | 一次更新程序和各渠道的工具，并告诉你还需要做什么 |
+| "升级 Agent Reach" | 同步各渠道工具并报告上游新版；本 fork 不自升级，换新版需手动装 fork 构建 |
 | "卸载 Agent Reach" | 先列出要删的东西，你确认后再删 |
 | "让另一个 AI 也能用" | 给那个 AI 也放一份使用说明 |
 

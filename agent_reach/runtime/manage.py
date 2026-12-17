@@ -798,17 +798,25 @@ def update_check() -> dict:
         rel = update_notice.fetch_latest(timeout=15)
     except Exception as exc:  # noqa: BLE001
         raise ReachError(UPSTREAM_BROKEN, f"could not reach GitHub: {exc}") from None
+    cache_warning = None
     try:
         update_notice.write_cache(rel)
-    except OSError:
-        pass
-    return {
+    except Exception as exc:  # noqa: BLE001
+        # The cache only feeds the version notice. A write failure (disk,
+        # permissions, or PrivatePathError from the symlink guard) must be
+        # reported, never abort update()/sync() — the channel sync the
+        # user asked for still has to run.
+        cache_warning = f"version notice cache not written: {type(exc).__name__}: {exc}"
+    result = {
         "current": __version__,
         "latest": rel["latest"],
         "update_available": update_notice.version_tuple(rel["latest"]) > update_notice.version_tuple(__version__),
         "notes": rel["notes"],
         "self_upgrade": "disabled",
     }
+    if cache_warning:
+        result["cache_warning"] = cache_warning
+    return result
 
 
 def install_method() -> str:

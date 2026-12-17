@@ -332,6 +332,28 @@ def test_update_check_compares_versions_and_refreshes_the_cache(monkeypatch, lat
     assert (update_notice.notice() is not None) is available
 
 
+def test_update_cache_write_failure_warns_and_sync_still_runs(env, monkeypatch):
+    """A PrivatePathError from the notice-cache write must surface as
+    cache_warning, not abort update() before the channel sync."""
+    from agent_reach.utils.paths import PrivatePathError
+
+    monkeypatch.setattr(update_notice, "fetch_latest",
+                        lambda timeout=10: {"latest": "9.9.9", "notes": "n"})
+
+    def refuse(info):
+        raise PrivatePathError("cache path is a symlink")
+
+    monkeypatch.setattr(update_notice, "write_cache", refuse)
+    info = manage.update_check()
+    assert info["latest"] == "9.9.9"
+    assert "PrivatePathError" in info["cache_warning"]
+    synced = []
+    monkeypatch.setattr(manage, "sync", lambda: synced.append(True) or {"user_actions": []})
+    result = manage.update()
+    assert synced == [True]
+    assert "cache_warning" in result
+
+
 def test_version_tuple_orders_fork_post_builds():
     vt = update_notice.version_tuple
     assert vt("1.6.2") < vt("1.6.2.post1") < vt("1.6.2.post2") < vt("1.6.3")

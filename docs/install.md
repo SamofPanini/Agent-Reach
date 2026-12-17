@@ -1,6 +1,6 @@
-# Install or update Agent Reach
+# Install or update Agent Reach (hardened fork)
 
-For the AI doing the work. This one guide covers a fresh install, an update, and an upgrade from 1.5 or earlier. Run every command yourself. Each `agent-reach` command (1.6 and later) prints one JSON object; read `ok`, `result` and `error.hint`.
+This is the SamofPanini hardened fork of Panniantong/Agent-Reach. Install only from this fork; following the upstream guide installs the unhardened upstream build and discards the fork hardening. For the AI doing the work. This one guide covers a fresh install, an update, and an upgrade from 1.5 or earlier. Run every command yourself. Each `agent-reach` command (1.6 and later) prints one JSON object; read `ok`, `result` and `error.hint`.
 
 > ⚠️ The PyPI package named `agent-reach` is NOT this project. Never install it from PyPI; only use the GitHub URL below.
 
@@ -19,13 +19,13 @@ For the AI doing the work. This one guide covers a fresh install, an update, and
 ## 1. Install and set up
 
 ```bash
-uv tool install https://github.com/Panniantong/Agent-Reach/releases/latest/download/agent-reach.zip
+uv tool install https://github.com/SamofPanini/Agent-Reach/releases/latest/download/agent-reach.zip
 agent-reach setup
 ```
 
 `agent-reach` not found after install? Run `uv tool update-shell` and open a new shell.
 
-`setup` turns on the default channels and installs the agent skill.
+`setup` turns on the default channels. Installing the agent skill is opt-in (`setup --install-skill`).
 
 ## 2. Report to the user
 
@@ -37,7 +37,7 @@ Show `result.installation_report.markdown` to the user as is. The program genera
 agent-reach update
 ```
 
-It upgrades the program, every added channel's tools and the skill. Tell the user each line of `result.user_actions`, and show `result.installation_report.markdown` as is when it is present. If it fails, `error.hint` holds the exact command to run.
+It syncs every added channel's tools and refreshes an installed skill, and reports whether upstream published a newer release. This fork never self-upgrades or installs upstream code over itself; moving to a newer fork build is a deliberate manual install of that build. Tell the user each line of `result.user_actions`, and show `result.installation_report.markdown` as is when it is present. If it fails, `error.hint` holds the exact command to run.
 
 ## Upgrade from 1.5 or earlier
 
@@ -46,7 +46,7 @@ It upgrades the program, every added channel's tools and the skill. Tell the use
 1. Install uv if it is missing (see step 0).
 2. Install 1.6:
    ```bash
-   uv tool install --force https://github.com/Panniantong/Agent-Reach/releases/latest/download/agent-reach.zip
+   uv tool install --force https://github.com/SamofPanini/Agent-Reach/releases/latest/download/agent-reach.zip
    ```
 3. Open a new shell and check `agent-reach version` prints JSON. If it still prints the old line, run `uv tool update-shell`, open a new shell and check again.
 4. Run `agent-reach setup`. It keeps `~/.agent-reach/config.yaml`, removes the old Agent Reach program (only Agent Reach itself, never the user's other tools) and refreshes the skill for every AI.
