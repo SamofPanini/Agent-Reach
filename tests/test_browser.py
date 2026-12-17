@@ -38,22 +38,34 @@ def test_domain_match_is_exact_or_subdomain():
     assert not cdp.domain_matches("notreddit.com", "reddit.com")
 
 
-def test_extension_installs_at_a_stable_path_and_refreshes_only_on_new_release(home, monkeypatch, tmp_path):
+def test_extension_installs_only_the_pinned_release_with_matching_hash(home, monkeypatch, tmp_path):
+    import hashlib
+
     manifest = lambda v: (json.dumps({"manifest_version": 3, "version": v}), 0o644)  # noqa: E731
     v1 = _zip(tmp_path / "v1.zip", {"manifest.json": manifest("1.0.1"), "dist/background.js": ("//", 0o644)})
-    v2 = _zip(tmp_path / "v2.zip", {"manifest.json": manifest("1.0.2")})
-    release = {"assets": [{"name": "opencli-extension-v1.0.1.zip", "browser_download_url": "u1"}]}
-    _fake_downloads(monkeypatch, {browser.OPENCLI_RELEASE_API: release}, {"u1": v1, "u2": v2})
+    monkeypatch.setattr(browser, "OPENCLI_EXTENSION_ASSET", "opencli-extension-v1.0.1.zip")
+    monkeypatch.setattr(browser, "OPENCLI_EXTENSION_VERSION", "1.0.1")
+    monkeypatch.setattr(browser, "OPENCLI_EXTENSION_SHA256", hashlib.sha256(v1.read_bytes()).hexdigest())
+    release = {"assets": [{"name": "opencli-extension-v1.0.1.zip", "browser_download_url": "u1"},
+                          {"name": "opencli-extension-v9.9.9.zip", "browser_download_url": "u2"}]}
+    _fake_downloads(monkeypatch, {browser.OPENCLI_RELEASE_API: release}, {"u1": v1})
 
     assert browser.refresh_extension() == {"version": "1.0.1", "updated": True}
     assert (browser.extension_dir() / "dist" / "background.js").is_file()
     assert browser.refresh_extension() == {"version": "1.0.1", "updated": False}
+    # Even an explicit upgrade never floats past the pin.
+    assert browser.refresh_extension(upgrade=True) == {"version": "1.0.1", "updated": False}
+    assert browser._load_state()["extension_version"] == "1.0.1"
 
-    release["assets"] = [{"name": "opencli-extension-v1.0.2.zip", "browser_download_url": "u2"}]
-    assert browser.refresh_extension() == {"version": "1.0.1", "updated": False}
-    assert browser.refresh_extension(upgrade=True) == {"version": "1.0.2", "updated": True}
-    assert browser.extension_version() == "1.0.2"
-    assert browser._load_state()["extension_version"] == "1.0.2"
+
+def test_extension_refuses_a_checksum_mismatch(home, monkeypatch, tmp_path):
+    manifest = (json.dumps({"manifest_version": 3, "version": browser.OPENCLI_EXTENSION_VERSION}), 0o644)
+    bad = _zip(tmp_path / "bad.zip", {"manifest.json": manifest})
+    release = {"assets": [{"name": browser.OPENCLI_EXTENSION_ASSET, "browser_download_url": "u1"}]}
+    _fake_downloads(monkeypatch, {browser.OPENCLI_RELEASE_API: release}, {"u1": bad})
+    with pytest.raises(Exception, match="checksum"):
+        browser.refresh_extension()
+    assert browser.extension_version() is None
 
 
 def test_extension_refresh_offline_keeps_the_current_copy(home, monkeypatch):
@@ -212,13 +224,17 @@ def test_cloak_launcher_shares_profile_and_keeps_bridge_off_proxy(home, monkeypa
     launch = Mock(return_value=context)
     monkeypatch.setitem(sys.modules, "cloakbrowser", SimpleNamespace(launch_persistent_context=launch))
     monkeypatch.setenv("REACH_BROWSER_PROXY", "http://user:pass@127.0.0.1:7890")
+    monkeypatch.setenv("REACH_BROWSER_PROXY_PLAINTEXT_LOCAL", "127.0.0.1:7890")
     assert browser_watcher._launch_cloak("about:blank") is context
     kwargs = launch.call_args.kwargs
     assert launch.call_args.args == (str(browser.profile_dir()),)
     assert kwargs["headless"] is True
     assert kwargs["extension_paths"] == [str(browser.extension_dir())]
-    assert kwargs["proxy"] == {"server": "http://127.0.0.1:7890", "username": "user", "password": "pass",
-                                "bypass": "localhost,127.0.0.1,[::1]"}
+    # Authenticated proxies go through a loopback relay; credentials never
+    # reach Chromium's proxy settings or process arguments.
+    assert kwargs["proxy"]["bypass"] == "localhost,127.0.0.1,[::1]"
+    assert kwargs["proxy"]["server"].startswith("http://127.0.0.1:")
+    assert "username" not in kwargs["proxy"] and "password" not in kwargs["proxy"]
 
 
 def test_migration_keeps_old_profile_and_restores_one_shared_destination(home, monkeypatch):

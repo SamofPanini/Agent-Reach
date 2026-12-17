@@ -12,7 +12,7 @@ import json
 import shutil
 from pathlib import Path
 
-from agent_reach.utils.paths import ensure_no_symlink_path, home_dir, make_private_dir
+from agent_reach.utils.paths import ensure_no_symlink_path, home_dir, make_private_dir, tighten_private_tree
 
 
 def sessions_root() -> Path:
@@ -27,6 +27,7 @@ def session_dir(tool: str) -> Path:
         from .result import NEED_SETUP, ReachError
         raise ReachError(NEED_SETUP, "Unrecorded files occupy the native session directory; left untouched")
     path = make_private_dir(path)
+    tighten_private_tree(path)  # tool-written credential files: 0600/0700
     state.remember_path(path, "native session")
     return path
 
@@ -39,6 +40,8 @@ def session_env(tool: str) -> dict:
         # bili-cli falls back to reading the user's own browser cookies with
         # browser-cookie3, which on Windows finds them without HOME. Shadow that
         # module so the import fails and bili-cli uses only its saved login.
+        # The same directory's sitecustomize copies any environment proxy into
+        # bilibili-api's settings, which otherwise override it with proxy="".
         env["PYTHONPATH"] = str(Path(__file__).parent / "no_browser_cookies")
     return env
 

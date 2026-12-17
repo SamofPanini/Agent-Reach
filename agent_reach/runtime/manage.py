@@ -6,6 +6,8 @@ wraps it in {schema_version, ok, action, result, error}.
 
 from __future__ import annotations
 
+import contextlib
+
 import hashlib
 import json
 import os
@@ -414,6 +416,18 @@ def native_agents() -> Dict[str, tuple]:
 
 
 def skill_dir() -> Path:
+    """Real skill copy location; overridable via AGENT_REACH_SKILL_DIR or the
+    `skill_dir` config key (the folder that will contain SKILL.md)."""
+    override = os.environ.get("AGENT_REACH_SKILL_DIR", "").strip()
+    if not override:
+        try:
+            from agent_reach.config import Config
+
+            override = str(Config(read_only=True).data.get("skill_dir") or "").strip()
+        except Exception:  # noqa: BLE001
+            override = ""
+    if override:
+        return Path(override).expanduser()
     return home_dir() / ".agents" / "skills" / SKILL_NAME
 
 
@@ -706,8 +720,13 @@ def _optional_entry(c) -> dict:
     return {"channel": c.name, "level": c.level, "add": f"agent-reach add {c.name}", "needs": needs}
 
 
-def setup() -> dict:
-    """Add the default channels (except ones the user removed) and place the skill."""
+def setup(*, install_skill: bool = False) -> dict:
+    """Add the default channels (except ones the user removed).
+
+    Writing the agent skill into ~/.agents/skills and other agents' skills
+    folders is opt-in (`install_skill=True`, CLI `setup --install-skill`);
+    by default setup touches no agent configuration directories.
+    """
     if not state.exists() and (state.root() / "config.yaml").exists():
         migrate()
     if not state.exists():
@@ -719,7 +738,8 @@ def setup() -> dict:
     if state.load()["tools"].get("mcporter", {}).get("owner") == tools.OURS:
         tools.remove_private("mcporter")  # retired LinkedIn MCP transport, only our private copy
     state.mutate(lambda saved: [saved.pop(key, None) for key in ("reuse_sources", "ask_pending", "pending")])
-    skill = place_skill()
+    skill = place_skill() if install_skill else {**skill_status(), "skipped": True,
+                                                  "hint": "run `agent-reach setup --install-skill` to install the agent skill"}
     data = state.load()
     defaults = [c for c in _channels() if c.level == "default" and is_added(c, data)]
     added = []
@@ -831,9 +851,10 @@ def _ordered_tools(names) -> List[str]:
     return out
 
 
-def sync() -> dict:
+def sync(*, install_skill: bool = False) -> dict:
     """Bring every added channel's tools to their latest allowed version, prune unused
-    tools, drop channels this version no longer has, refresh the skill.
+    tools, drop channels this version no longer has, and refresh the skill only
+    when it is already installed or `install_skill` is set.
 
     `user_actions` are plain sentences for what the user must do now.
     """
@@ -873,8 +894,9 @@ def sync() -> dict:
             actions.append(f"The user needs to log in to {c.name} again: run `agent-reach login {c.name}`.")
     old_copies = _cleanup_old_copies()
     actions += _old_copy_actions(old_copies)
+    skill = place_skill() if (install_skill or skill_status()["installed"]) else {**skill_status(), "skipped": True}
     return {"version": __version__, "tools": synced, "problems": problems, "removed_tools": _prune(state.load()),
-            "dropped_channels": dropped, "user_actions": actions, "skill": place_skill(), "migration": migration,
+            "dropped_channels": dropped, "user_actions": actions, "skill": skill, "migration": migration,
             "old_copies": old_copies}
 
 
@@ -1013,6 +1035,12 @@ def uninstall(dry_run: bool = False) -> dict:
 
 CONFIG_KEYS = {"groq-key": "groq_api_key", "openai-key": "openai_api_key", "proxy": "proxy", "github-token": "github_token",
                "browser-port": "browser_port",
+               # Opt-ins (comma-separated channel names / "true" / path):
+               "session-reuse-sites": "session_reuse_sites",
+               "github-use-env-token": "github_use_env_token",
+               "skill-dir": "skill_dir",
+               "proxy-ca-sha256": "proxy_ca_sha256",
+               "proxy-allow-plaintext-local": "proxy_allow_plaintext_local",
 }
 
 
@@ -1030,5 +1058,247 @@ def configure(key: str, value: str) -> dict:
 
         if browser.watcher_running():  # our browser on the old port; it reopens on the new one when next used
             browser.stop()
-    Config().set(CONFIG_KEYS[key], int(value) if key == "browser-port" else value)
+    if key == "github-use-env-token":
+        parsed = value.strip().lower() in ("1", "true", "yes")
+    elif key == "browser-port":
+        parsed = int(value)
+    elif key == "proxy-ca-sha256":
+        # Explicit opt-in for trusting one proxy CA in the dedicated
+        # browser only; "none" revokes it. The environment variable takes
+        # precedence over this saved value, so results distinguish clearing
+        # the saved config from revoking the *effective* authorization:
+        # while an env fingerprint is set, a config change changes nothing
+        # effective and is reported as such, never as revoked.
+        #
+        # Every path of this key — env config-only change, same-fingerprint
+        # shortcut, revocation/rotation — runs under the same start_lock
+        # that serializes browser launch, and the effective authorization
+        # is (re-)read only after the lock is held. Concurrent configure
+        # calls therefore decide and persist on one serialized snapshot:
+        # a call can never judge "unchanged" (or "env still authorizes")
+        # from a pre-lock snapshot while another call has in fact changed
+        # the effective authorization, which would bypass the session
+        # termination / NSS cleanup below. Persisting itself is a config
+        # transaction (agent_reach.config): under the config transaction
+        # lock the file is re-read and only this key is merged in, so a
+        # concurrent ordinary configure of a different key — which takes
+        # only the transaction lock, never start_lock — can neither
+        # overwrite this CA change nor be overwritten by it. Lock
+        # ordering is fixed: start_lock -> config transaction lock, never
+        # the reverse (see SECURITY.md).
+        #
+        # A running watcher/browser loaded its trust store at startup, so
+        # removing the CA from the NSS database alone does not revoke it
+        # for that session. When the effective authorization changes (or
+        # revocation is requested), the pre-change session is terminated
+        # and verified gone and the managed CAs are removed and verified
+        # absent, all under start_lock, before success is reported. The
+        # config is then persisted and only after that succeeds is the CA
+        # config generation bumped, so no later ensure_running can reuse a
+        # pre-change instance. Failure semantics are explicit, never
+        # "no side effects", and distinguish the persistence phases via
+        # the committed flag on the config write error: if persisting
+        # fails before the atomic replace, the old session is already
+        # stopped and the managed CA already removed, but the saved
+        # config and the generation are unchanged; if it fails after the
+        # replace (permission tightening), the config is committed, the
+        # generation is still advanced so state converges, and the error
+        # says the config was committed but its permissions could not be
+        # tightened; if the generation bump fails after persisting, the
+        # config is committed and the session/NSS cleanup already
+        # happened, but the generation did not advance — the generation
+        # records the fingerprint it was bumped for, so re-running the
+        # same fingerprint detects the pending bump and converges it
+        # (terminate/remove/bump) instead of taking the same-fingerprint
+        # shortcut. Either way the error says which, and
+        # "cleared"/"revoked" is never reported for trust that may still
+        # be live.
+        from . import browser
+
+        try:
+            parsed = browser.normalize_ca_fingerprint(value)
+        except ValueError as exc:
+            raise ReachError(BAD_INPUT, str(exc)) from None
+        result = {"key": key, "saved": True}
+        with browser.start_lock():
+            legacy = browser.legacy_proxy_ca_db()
+            if legacy is not None:
+                result["legacy_ca_migration"] = (
+                    f"an older version may have imported proxy CAs into {legacy}; "
+                    "current code never touches that database and does not "
+                    "auto-clear it — inspect/remove those certificates manually "
+                    "(e.g. certutil -d sql:<path> -L / -D) if they are not wanted")
+            # Re-read under the lock: this snapshot, not any pre-lock one,
+            # decides every branch below.
+            effective_before, source_before = browser.proxy_ca_authorization()
+            env_present = source_before == "env"
+            env_fingerprint = effective_before if env_present else None
+            if env_present and env_fingerprint:
+                # Env authorization survives any config change: save/clear
+                # the config only, leave the session and NSS database
+                # under the still-effective env authorization, and say so.
+                if parsed is None:
+                    Config().delete(CONFIG_KEYS[key])
+                    result["cleared"] = True
+                else:
+                    Config().set(CONFIG_KEYS[key], parsed)
+                result.update(effective_source="env", effective_changed=False,
+                              env_override=True, revoked_effective=False,
+                              session_terminated=False, config_committed=True)
+                result["warning"] = (
+                    "AGENT_REACH_PROXY_CA_SHA256 still authorizes a proxy CA "
+                    "and takes precedence over the saved config; only the "
+                    "config was changed — the effective authorization is NOT "
+                    "revoked or rotated, and any running browser session "
+                    "remains under the env authorization. Unset "
+                    "AGENT_REACH_PROXY_CA_SHA256 and re-run to revoke")
+                return result
+            if env_present and parsed is not None:
+                # Env is set to "none" (opt-in disabled): saving a
+                # fingerprint is not effective while the env var stands.
+                Config().set(CONFIG_KEYS[key], parsed)
+                result.update(effective_source="env", effective_changed=False,
+                              env_override=True, revoked_effective=False,
+                              session_terminated=False, config_committed=True)
+                result["warning"] = (
+                    "AGENT_REACH_PROXY_CA_SHA256=none disables the proxy CA "
+                    "opt-in and takes precedence over the saved fingerprint; "
+                    "the saved value is not in effect")
+                return result
+            # No env fingerprint in the way (env absent, or env=none with
+            # a revocation request): this change is the effective one.
+            # The same-fingerprint shortcut is judged on the locked
+            # snapshot above, so it cannot skip a termination/cleanup
+            # that a concurrent change made necessary. It is also refused
+            # when the CA config generation does not yet cover this
+            # fingerprint — the pending state left by a change whose
+            # config committed but whose generation bump failed (or by an
+            # older version with no record): the retry then runs the full
+            # terminate/remove/persist/bump path below and converges the
+            # generation instead of reporting an unchanged shortcut.
+            generation_pending = (
+                parsed is not None and parsed == effective_before
+                and browser.ca_generation_pending(parsed))
+            if (parsed is not None and parsed == effective_before
+                    and not generation_pending):
+                Config().set(CONFIG_KEYS[key], parsed)
+                result.update(effective_source="config",
+                              effective_changed=False,
+                              session_terminated=False, config_committed=True)
+                return result
+            terminated = browser.terminate_running_session()
+            removed = browser.remove_proxy_ca_trusted()
+            # Persist first; advance the generation only once the new
+            # config is committed (see failure semantics above). A
+            # post-replace failure (permission tightening) still counts
+            # as committed: fall through to the generation bump so the
+            # state converges, then report the permission failure.
+            permission_error = None
+            try:
+                if parsed is None:
+                    Config().delete(CONFIG_KEYS[key])
+                else:
+                    Config().set(CONFIG_KEYS[key], parsed)
+            except Exception as exc:
+                if not getattr(exc, "committed", False):
+                    raise ReachError(
+                        UPSTREAM_BROKEN,
+                        "proxy CA config was NOT committed "
+                        f"({exc.__class__.__name__}: {exc}); the previous "
+                        "browser session was already stopped and the managed "
+                        "CA already removed and verified absent, but the "
+                        "saved config and the CA config generation are "
+                        "unchanged — re-run configure to retry") from None
+                permission_error = exc
+            try:
+                generation = browser.bump_ca_config_generation(parsed)
+            except Exception as exc:
+                permission_note = (
+                    "; tightening the config file permissions also failed "
+                    f"({permission_error.__class__.__name__}: "
+                    f"{permission_error})" if permission_error else "")
+                raise ReachError(
+                    UPSTREAM_BROKEN,
+                    "proxy CA config was committed and the previous "
+                    "browser session was stopped and the managed CA "
+                    "removed, but the CA config generation could not be "
+                    f"advanced ({exc.__class__.__name__}: {exc})"
+                    f"{permission_note}; re-run configure so no "
+                    "pre-change session can be reused") from None
+            if permission_error is not None:
+                raise ReachError(
+                    UPSTREAM_BROKEN,
+                    "proxy CA config was committed, the previous browser "
+                    "session was stopped, the managed CA removed and the "
+                    "CA config generation advanced, but tightening the "
+                    "config file permissions failed "
+                    f"({permission_error.__class__.__name__}: "
+                    f"{permission_error}); check the config file "
+                    "permissions (owner-only) and re-run configure") from None
+            if parsed is None:
+                result.update(cleared=True, revoked_effective=True)
+            else:
+                result["revoked_effective"] = False
+            result.update(
+                effective_source="env" if env_present else
+                ("config" if parsed is not None else None),
+                # A pending-generation convergence re-runs the full path
+                # for an already-effective fingerprint: the authorization
+                # value did not change, but the generation/session state
+                # was brought back in line, which generation_converged
+                # names explicitly.
+                effective_changed=not generation_pending,
+                config_committed=True,
+                ca_config_generation=generation,
+                session_terminated=terminated,
+                no_running_session=not browser.is_running()
+                and not browser.watcher_running(),
+                ca_removed=removed, ca_verified_absent=True)
+            if generation_pending:
+                result["generation_converged"] = True
+            if parsed is not None:
+                result["note"] = (
+                    "previous session terminated and its managed CA "
+                    "removed; the fingerprint is imported and verified "
+                    "at the next browser launch")
+        return result
+    elif key == "proxy-allow-plaintext-local":
+        # Explicit opt-in for cleartext Basic credentials to one exact
+        # local endpoint; default is verified TLS only. "none" clears it.
+        # The environment variable takes precedence over the saved value.
+        from . import browser
+
+        try:
+            endpoints = browser.normalize_plaintext_local_endpoints(value)
+        except ValueError as exc:
+            raise ReachError(BAD_INPUT, str(exc)) from None
+        result = {"key": key, "saved": True}
+        if not endpoints:
+            Config().delete(CONFIG_KEYS[key])
+            result["cleared"] = True
+            env_endpoints, env_source = browser.proxy_plaintext_local_authorization()
+            if env_source == "env" and env_endpoints:
+                result["env_override"] = True
+                result["warning"] = (
+                    "AGENT_REACH_PROXY_ALLOW_PLAINTEXT_LOCAL still approves "
+                    "cleartext endpoints and takes precedence over the "
+                    "cleared config; unset it to fully revoke")
+            return result
+        Config().set(CONFIG_KEYS[key],
+                     browser.format_plaintext_local_endpoints(endpoints))
+        _, effective_source = browser.proxy_plaintext_local_authorization()
+        result["effective_source"] = effective_source
+        if effective_source == "env":
+            result["warning"] = (
+                "AGENT_REACH_PROXY_ALLOW_PLAINTEXT_LOCAL is set and takes "
+                "precedence over the saved endpoints")
+        return result
+    else:
+        parsed = value
+    # Ordinary keys take only the config transaction lock (inside
+    # Config.set: re-read, merge this key, atomic replace) and never
+    # start_lock, so they cannot deadlock against configure
+    # proxy-ca-sha256 (start_lock -> config transaction lock) and cannot
+    # overwrite a concurrent CA revocation/rotation of a different key.
+    Config().set(CONFIG_KEYS[key], parsed)
     return {"key": key, "saved": True}

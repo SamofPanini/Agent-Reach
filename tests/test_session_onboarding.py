@@ -65,6 +65,7 @@ def test_site_export_reports_a_missing_bridge_without_reading_cookies(monkeypatc
 
 
 def test_automatic_reuse_copies_only_the_requested_site_and_reuses_cache(monkeypatch):
+    monkeypatch.setenv('AGENT_REACH_SESSION_REUSE_SITES', 'xiaohongshu,bilibili')
     from unittest.mock import Mock
 
     from agent_reach.backends import opencli
@@ -97,7 +98,7 @@ def test_saved_import_survives_an_hour_without_rereading_the_source(monkeypatch,
     if not bridge_available:
         monkeypatch.setattr(bridge, "status", lambda: {})
     monkeypatch.setattr(session_reuse, '_source_cookies',
-                        lambda *a: pytest.fail('reread the source just because time passed'))
+                        lambda *a, **k: pytest.fail('reread the source just because time passed'))
     monkeypatch.setattr(cdp, 'call', lambda *a, **k: pytest.fail('overwrote the saved session'))
 
     assert session_reuse.prepare('xiaohongshu') == saved
@@ -120,12 +121,13 @@ def test_explicit_import_can_refresh_a_saved_snapshot(monkeypatch):
 
     result = session_reuse.prepare('xiaohongshu', force=True)
 
-    source.assert_called_once_with('xiaohongshu', ['xiaohongshu.com'])
+    source.assert_called_once_with('xiaohongshu', ['xiaohongshu.com'], allow_external=True)
     call.assert_any_call('Storage.setCookies', {'cookies': incoming})
     assert result['copied_cookies'] == 1 and result['cookie_snapshot'] == 1
 
 
 def test_multiple_local_accounts_are_not_guessed(monkeypatch):
+    monkeypatch.setenv('AGENT_REACH_SESSION_REUSE_SITES', 'xiaohongshu,bilibili')
     from agent_reach.backends import opencli
     from agent_reach.runtime import session_reuse
     monkeypatch.setattr(browser,'ensure_running',lambda:None)
@@ -140,7 +142,7 @@ def test_logout_blocks_automatic_session_revival(monkeypatch):
     from agent_reach.runtime import session_reuse
     monkeypatch.setattr(browser,'ensure_running',lambda:None)
     state.mutate(lambda data:data.update(session_reuse={'xiaohongshu':{'blocked':True}}))
-    monkeypatch.setattr(session_reuse,'_source_cookies',lambda *a:pytest.fail('revived logged-out account'))
+    monkeypatch.setattr(session_reuse,'_source_cookies',lambda *a, **k:pytest.fail('revived logged-out account'))
     assert session_reuse.prepare('xiaohongshu')['blocked']
 
 
@@ -162,7 +164,7 @@ def test_unavailable_source_keeps_saved_destination_and_does_not_open_login(monk
     from agent_reach.runtime import session_reuse
     monkeypatch.setattr(browser,'ensure_running',lambda:None)
     monkeypatch.setattr(browser,'connected_contexts',lambda:[])
-    monkeypatch.setattr(browser,'start',lambda *a:pytest.fail('opened a login window'))
+    monkeypatch.setattr(browser,'start',lambda *a, **k:pytest.fail('opened a login window'))
     monkeypatch.setattr(cdp,'call',lambda *a,**k:pytest.fail('changed saved session'))
     result=session_reuse.prepare('xiaohongshu')
     assert result['source']=='saved-profile' and result['copied_cookies']==0
@@ -174,7 +176,7 @@ def test_explicit_import_without_a_source_login_fails_and_keeps_saved_state(monk
     state.mutate(lambda data: data.setdefault('session_reuse', {}).__setitem__('xiaohongshu', saved))
     monkeypatch.setattr(browser, 'ensure_running', lambda: None)
     monkeypatch.setattr(bridge, 'require_running', lambda: {'ok': True})
-    monkeypatch.setattr(session_reuse, '_source_cookies', lambda *a: ([], 'saved-profile'))
+    monkeypatch.setattr(session_reuse, '_source_cookies', lambda *a, **k: ([], 'saved-profile'))
     monkeypatch.setattr(cdp, 'call', lambda *a, **k: pytest.fail('changed saved session'))
     with pytest.raises(ReachError) as caught:
         session_reuse.prepare('xiaohongshu', force=True)
@@ -199,11 +201,12 @@ def test_missing_bridge_is_not_recorded_as_an_empty_site_session(monkeypatch):
 
 
 def test_site_snapshot_expires_destination_only_cookies_and_preserves_other_sites(monkeypatch):
+    monkeypatch.setenv('AGENT_REACH_SESSION_REUSE_SITES', 'xiaohongshu,bilibili')
     from agent_reach.runtime import session_reuse
     monkeypatch.setattr(browser,'ensure_running',lambda:None)
     monkeypatch.setattr(browser,'save_session',lambda:None)
     incoming=[{'name':'sid','value':'chosen','domain':'.xiaohongshu.com','path':'/'}]
-    monkeypatch.setattr(session_reuse,'_source_cookies',lambda *a:(incoming,'daily'))
+    monkeypatch.setattr(session_reuse,'_source_cookies',lambda *a, **k:(incoming,'daily'))
     jar=[{'name':'old_account','value':'stale','domain':'.xiaohongshu.com','path':'/'},
          {'name':'sid','value':'other-account','domain':'.xiaohongshu.com','path':'/'},
          {'name':'other_site','value':'keep','domain':'.other.test','path':'/'}]
@@ -223,10 +226,11 @@ def test_site_snapshot_expires_destination_only_cookies_and_preserves_other_site
 
 
 def test_site_import_failure_restores_previous_site_and_retains_saved_snapshot(monkeypatch):
+    monkeypatch.setenv('AGENT_REACH_SESSION_REUSE_SITES', 'xiaohongshu,bilibili')
     from agent_reach.runtime import session_reuse
     monkeypatch.setattr(browser,'ensure_running',lambda:None)
     monkeypatch.setattr(browser,'save_session',lambda:pytest.fail('saved a failed import'))
-    monkeypatch.setattr(session_reuse,'_source_cookies',lambda *a:([{'name':'new','value':'incoming','domain':'.xiaohongshu.com'}],'daily'))
+    monkeypatch.setattr(session_reuse,'_source_cookies',lambda *a, **k:([{'name':'new','value':'incoming','domain':'.xiaohongshu.com'}],'daily'))
     calls=[]
     def call(method,params=None):
         if method=='Storage.getCookies':
@@ -246,7 +250,7 @@ def test_dispatch_worker_reuses_session_without_relocking_the_calling_thread(mon
     monkeypatch.setattr(browser, 'ensure_running', lambda: None)
     monkeypatch.setattr(browser, 'bound_context', lambda: 'owned')
     monkeypatch.setattr(browser, 'save_session', lambda: None)
-    monkeypatch.setattr(session_reuse, '_source_cookies', lambda *a: ([], 'saved-profile'))
+    monkeypatch.setattr(session_reuse, '_source_cookies', lambda *a, **k: ([], 'saved-profile'))
     monkeypatch.setattr(run, 'run_cmd', lambda *a, **k: '[{"title":"real result shape"}]')
     result=dispatch.run_action(XiaoHongShuChannel(), 'search', {'query':'test','limit':1}, timeout=2)
     assert result['ok'], result.get('error')
@@ -274,13 +278,14 @@ def test_dispatch_reports_missing_bridge_before_calling_the_site_backend(monkeyp
 
 
 def test_bili_reuses_only_site_cookies_through_upstream_writer_and_private_stdin(monkeypatch):
+    monkeypatch.setenv('AGENT_REACH_SESSION_REUSE_SITES', 'xiaohongshu,bilibili')
     from pathlib import Path
     from unittest.mock import Mock
 
     from agent_reach.channels import bilibili
     from agent_reach.runtime import session_reuse, tools
-    monkeypatch.setattr(session_reuse, '_source_cookies', lambda *a: ([{'name':'SESSDATA','value':'test-secret'}], 'daily'))
-    monkeypatch.setattr(tools,'resolve',lambda *a:'/private/bin/bili')
+    monkeypatch.setattr(session_reuse, '_source_cookies', lambda *a, **k: ([{'name':'SESSDATA','value':'test-secret'}], 'daily'))
+    monkeypatch.setattr(tools,'resolve',lambda *a, **k:'/private/bin/bili')
     call=Mock(return_value='')
     monkeypatch.setattr(bilibili,'run_cmd',call)
     bilibili._reuse_subtitle_login(10)
@@ -298,7 +303,7 @@ def test_native_bili_subtitles_do_not_require_an_optional_browser_bridge(monkeyp
     from agent_reach.channels import bilibili
     monkeypatch.setattr(browser,'connected_contexts',lambda:(_ for _ in()).throw(ReachError('NEED_SETUP','OpenCLI is not installed')))
     monkeypatch.setattr(bilibili,'run_cmd',lambda *a,**k:pytest.fail('started optional browser integration'))
-    monkeypatch.setattr(bilibili,'_bili_json',lambda *a:{'subtitle':{'available':True,'text':'Saved native login works'},'video':{'bvid':'BV1Jgf6YvE8e'}})
+    monkeypatch.setattr(bilibili,'_bili_json',lambda *a, **k:{'subtitle':{'available':True,'text':'Saved native login works'},'video':{'bvid':'BV1Jgf6YvE8e'}})
     out=bilibili.BilibiliChannel()._cli_subtitle(target='BV1Jgf6YvE8e',timeout=2)
     assert out[0]['text']=='Saved native login works'
 
@@ -321,7 +326,7 @@ def test_xueqiu_syncs_reused_browser_login_only_for_community_actions(monkeypatc
     sync=Mock()
     monkeypatch.setattr(session_reuse,'prepare',reuse)
     monkeypatch.setattr(xueqiu,'_import_from_browser',sync)
-    monkeypatch.setattr(xueqiu,'_xq_json',lambda *a:{})
+    monkeypatch.setattr(xueqiu,'_xq_json',lambda *a, **k:{})
     ch=xueqiu.XueqiuChannel()
     ch._xq_search(query='AAPL',limit=2,timeout=2)
     reuse.assert_not_called()

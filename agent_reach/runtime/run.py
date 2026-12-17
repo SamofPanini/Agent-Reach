@@ -86,7 +86,11 @@ def run_cmd(
         raise ReachError(NEED_SETUP, f"{name} is not installed")
     run_env = utf8_subprocess_env()
     if env:
-        run_env.update(env)
+        for key, value in env.items():
+            if value is None:  # explicit removal, e.g. ambient credential vars
+                run_env.pop(key, None)
+            else:
+                run_env[key] = value
     # The local API worker is already in a supervised process group. Keep its
     # children there so the API's hard deadline can stop the entire execution.
     supervised = os.environ.get("REACH_API_SUPERVISED") == "1"

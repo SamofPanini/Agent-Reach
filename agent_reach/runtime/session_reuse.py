@@ -1,11 +1,17 @@
 """Site-scoped local session reuse. Source browsers are read-only and never cloned.
 
-The user removed the dedicated-only policy. Use existing connected browsers,
-then saved Reach state, before requesting a human login. No password/keychain API.
+Copying cookies out of another local browser is OFF by default. It happens
+only for sites the user explicitly authorized, either per invocation
+(`agent-reach login <channel> --import-existing`, i.e. ``force=True``) or by
+listing the channel in the ``session_reuse_sites`` config key /
+``AGENT_REACH_SESSION_REUSE_SITES`` env var (comma-separated channel names).
+Restoring Agent Reach's own saved session snapshot is not affected.
+No password/keychain API.
 """
 from __future__ import annotations
 
 import json
+import os
 import time
 
 from agent_reach.utils.paths import PrivatePathError, read_small_text_no_follow
@@ -35,6 +41,28 @@ def _cookies(rows, domains) -> list:
     return out
 
 
+def authorized_sites() -> set:
+    """Channels the user explicitly allowed cookie copying for (default: none)."""
+    sites = set()
+    raw_env = os.environ.get("AGENT_REACH_SESSION_REUSE_SITES", "")
+    sites.update(s.strip() for s in raw_env.split(",") if s.strip())
+    try:
+        from agent_reach.config import Config
+
+        raw = Config(read_only=True).data.get("session_reuse_sites")
+    except Exception:  # noqa: BLE001 - a broken config must not enable copying
+        raw = None
+    if isinstance(raw, str):
+        sites.update(s.strip() for s in raw.split(",") if s.strip())
+    elif isinstance(raw, (list, tuple, set)):
+        sites.update(str(s).strip() for s in raw if str(s).strip())
+    return sites
+
+
+def reuse_authorized(channel: str) -> bool:
+    return channel in authorized_sites()
+
+
 def profiles() -> list:
     return [{"id": context, "dedicated": context == browser.bound_context()}
             for context in browser.connected_contexts()]
@@ -51,10 +79,11 @@ def use(profile: str) -> dict:
     return {"source_profile": profile, "scope": "requested site only", "source_changed": False}
 
 
-def _source_cookies(channel: str, domains) -> tuple[list, str]:
+def _source_cookies(channel: str, domains, *, allow_external: bool = False) -> tuple[list, str]:
     from agent_reach.backends.opencli import export_site_cookies
     try:
-        contexts = [p["id"] for p in profiles() if not p["dedicated"]]
+        # External browsers are only consulted with explicit per-site opt-in.
+        contexts = [p["id"] for p in profiles() if not p["dedicated"]] if allow_external else []
     except ReachError as exc:
         if exc.code != NEED_SETUP:
             raise
@@ -101,7 +130,7 @@ def prepare(channel: str, *, force: bool = False) -> dict:
         if not force and (record.get("blocked") or record.get("source") == "manual"
                           or (record.get("cookie_snapshot") == 1 and record.get("copied_cookies", 0) > 0)):
             return record
-        cookies, source = _source_cookies(channel, site_domains(ch))
+        cookies, source = _source_cookies(channel, site_domains(ch), allow_external=force or reuse_authorized(channel))
         # Source discovery tolerates a disconnected optional Bridge for native
         # CLI sessions. A browser-backed action still needs it before recording
         # discovery as a successful (possibly empty) site snapshot.

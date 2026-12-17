@@ -87,6 +87,42 @@ def make_private_dir(path: str | Path) -> Path:
     return target
 
 
+def tighten_private_tree(root: str | Path) -> None:
+    """Best-effort: dirs 0700, files 0600 under `root` (POSIX only).
+
+    For trees created by other tools (browser profile, extracted extension,
+    native-tool session homes) whose files may hold credentials. Symlinks
+    are never followed or chmodded.
+    """
+    if sys.platform == "win32":
+        return
+    base = Path(root)
+    if base.is_symlink() or not base.exists():
+        return
+    try:
+        if base.is_dir():
+            os.chmod(base, 0o700)
+            for dirpath, dirnames, filenames in os.walk(base):
+                dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
+                for d in dirnames:
+                    try:
+                        os.chmod(Path(dirpath) / d, 0o700)
+                    except OSError:
+                        pass
+                for f in filenames:
+                    target = Path(dirpath) / f
+                    if target.is_symlink():
+                        continue
+                    try:
+                        os.chmod(target, 0o600)
+                    except OSError:
+                        pass
+        else:
+            os.chmod(base, 0o600)
+    except OSError:
+        pass
+
+
 def _replace(src: Path, dst: Path) -> None:
     """os.replace; on Windows retry briefly while another process has `dst` open."""
     for attempt in range(20):

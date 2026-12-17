@@ -98,7 +98,9 @@ def reuse_browser_session(timeout: float) -> bool:
     saved = state.load().get("session_reuse", {}).get("bilibili", {})
     if saved.get("blocked") or saved.get("source") == "manual":
         return False
-    cookies, source = session_reuse._source_cookies("bilibili", ("bilibili.com",))
+    if not session_reuse.reuse_authorized("bilibili"):
+        return False  # cookie copying is opt-in per site; see session_reuse
+    cookies, source = session_reuse._source_cookies("bilibili", ("bilibili.com",), allow_external=True)
     jar = {c["name"]: c["value"] for c in cookies}
     if not jar.get("SESSDATA"):
         return False  # keep a saved native login when no connected local source exists

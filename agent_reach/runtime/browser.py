@@ -9,12 +9,14 @@ and closes it after 600 seconds without use. Website adapters stay upstream.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import platform
 import re
 import shutil
 import signal
+import ssl
 import socket
 import subprocess
 import sys
@@ -32,6 +34,7 @@ from agent_reach.utils.paths import (
     home_dir,
     make_private_dir,
     read_small_text_no_follow,
+    tighten_private_tree,
 )
 from agent_reach.utils.process import windows_hidden_kwargs
 
@@ -56,6 +59,38 @@ def configured_port() -> int:
 
 
 CDP_PORT = configured_port()
+
+_PROXY_ENV_VARS = (
+    "https_proxy",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+    "http_proxy",
+    "HTTP_PROXY",
+)
+
+
+def browser_proxy() -> str:
+    """Proxy for the dedicated browser: `configure proxy` first, else environment.
+
+    Upstream only honoured the saved config value, so on hosts where egress
+    must go through the environment proxy (HTTPS_PROXY / ALL_PROXY /
+    HTTP_PROXY) the dedicated browser connected directly and every site
+    fetch failed. Only the environment is read as a fallback; no proxy
+    address or credential is stored in code or logs. With neither set this
+    returns "" and behaviour matches upstream.
+    """
+    with contextlib.suppress(Exception):
+        from agent_reach.config import Config
+
+        saved = Config(read_only=True).get("proxy")
+        if saved:
+            return str(saved)
+    for name in _PROXY_ENV_VARS:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return ""
 CDP_URL = f"http://127.0.0.1:{CDP_PORT}"
 _CONTEXT_RE = re.compile(r"^\s*(\S+)\s+[—-]\s+connected\b", re.M)
 
@@ -69,9 +104,463 @@ _LOCK_WAIT = START_WAIT + 30.0
 #: How long Windows setup waits for the user to add the extension from the Web Store.
 _STORE_WAIT = 180.0
 
-OPENCLI_RELEASE_API = "https://api.github.com/repos/jackwener/OpenCLI/releases/latest"
-_EXTENSION_ASSET_RE = re.compile(r"^opencli-extension-.*\.zip$")
+# The OpenCLI extension is pinned: exact release tag, asset name and SHA-256.
+# Hash source: GitHub release asset `digest` for v2.1.0, read 2026-12-16.
+# Bump all three together in a reviewed release; never float to "latest".
+OPENCLI_RELEASE_TAG = "v2.1.0"
+OPENCLI_EXTENSION_ASSET = "opencli-extension-v1.0.28.zip"
+OPENCLI_EXTENSION_VERSION = "1.0.28"
+OPENCLI_EXTENSION_SHA256 = "804aca7a1ea7e80f301ee985b7029c24a1a0a741d1953ccf263db88bc15c2902"
+OPENCLI_RELEASE_API = f"https://api.github.com/repos/jackwener/OpenCLI/releases/tags/{OPENCLI_RELEASE_TAG}"
 _USER_AGENT = "agent-reach"
+
+
+
+def _pem_certificates(bundle: str) -> list:
+    """Split a PEM bundle into individual certificate blocks."""
+    blocks, current = [], []
+    for line in bundle.splitlines():
+        if "BEGIN CERTIFICATE" in line:
+            current = [line]
+        elif current:
+            current.append(line)
+            if "END CERTIFICATE" in line:
+                blocks.append("\n".join(current) + "\n")
+                current = []
+    return blocks
+
+
+def normalize_ca_fingerprint(value) -> Optional[str]:
+    """Normalize a SHA-256 certificate fingerprint; None for empty/"none".
+
+    Raises ValueError for anything that is not 64 hex digits (colons and
+    spaces are allowed as separators, as certutil prints them).
+    """
+    if value is None:
+        return None
+    text = re.sub(r"[:\s]", "", str(value)).strip().lower()
+    if text in ("", "none", "off", "false"):
+        return None
+    if not re.fullmatch(r"[0-9a-f]{64}", text):
+        raise ValueError("proxy CA fingerprint must be a SHA-256 fingerprint (64 hex digits)")
+    return text
+
+
+def proxy_ca_authorization() -> tuple:
+    """(fingerprint, source) for the proxy-CA opt-in; source is env/config/None.
+
+    Opt-in only, batch-1 style: `AGENT_REACH_PROXY_CA_SHA256` env var or
+    `agent-reach configure proxy-ca-sha256 <fingerprint>`. The environment
+    takes precedence over the saved config, explicitly: when the env var is
+    set (including to "none", which disables the opt-in) the config value is
+    ignored. Callers that report authorization state must name the source so
+    clearing the config is never mistaken for revoking an env authorization.
+    Without either, no CA is ever imported and behaviour matches upstream.
+
+    This fingerprint authorizes importing one CA into the dedicated
+    browser's NSS database (trust for sites reached through a TLS-terminating
+    proxy). It is not a pin for the relay's TLS connection to an https
+    upstream proxy; that hop is verified against the system roots plus
+    SSL_CERT_FILE (see browser_watcher._upstream_tls_context).
+    """
+    raw = os.environ.get("AGENT_REACH_PROXY_CA_SHA256", "").strip()
+    try:
+        if raw:
+            return normalize_ca_fingerprint(raw), "env"
+        saved = ""
+        with contextlib.suppress(Exception):
+            from agent_reach.config import Config
+
+            saved = str(Config(read_only=True).get("proxy_ca_sha256") or "").strip()
+        if saved:
+            return normalize_ca_fingerprint(saved), "config"
+    except ValueError as exc:
+        raise _ca_error(f"invalid proxy CA authorization: {exc}") from None
+    return None, None
+
+
+def proxy_ca_fingerprint() -> Optional[str]:
+    """Explicitly authorized proxy-CA fingerprint, or None (default)."""
+    return proxy_ca_authorization()[0]
+
+
+def normalize_plaintext_local_endpoints(value) -> tuple:
+    """Normalize an approved-plaintext-endpoint list to ((host, port), ...).
+
+    Accepts a comma-separated string (or iterable) of exact ``host:port``
+    endpoints, IPv6 hosts bracketed. Empty/"none" means no endpoint is
+    approved. Raises ValueError for anything else (schemes, credentials,
+    paths, missing ports): approval is for one exact local endpoint, never
+    a pattern.
+    """
+    if value is None:
+        return ()
+    items = value.split(",") if isinstance(value, str) else list(value)
+    endpoints = []
+    for item in items:
+        text = str(item).strip()
+        if text.lower() in ("", "none", "off", "false"):
+            continue
+        parsed = urllib.parse.urlsplit("//" + text)
+        try:
+            host, port = parsed.hostname, parsed.port
+        except ValueError:
+            host = port = None
+        if (not host or not port or parsed.username or parsed.password
+                or parsed.path not in ("", "/") or parsed.query or parsed.fragment
+                or any(ch.isspace() for ch in text)):
+            raise ValueError(
+                "proxy-allow-plaintext-local endpoints must be exact host:port "
+                "values (comma-separated), without scheme or credentials")
+        endpoint = (host.lower(), port)
+        if endpoint not in endpoints:
+            endpoints.append(endpoint)
+    return tuple(endpoints)
+
+
+def proxy_plaintext_local_authorization() -> tuple:
+    """(endpoints, source) approved for cleartext http proxy credentials.
+
+    Default: none approved, so Basic credentials are only ever sent over
+    verified TLS to an https proxy. A local cleartext egress proxy needs an
+    explicit opt-in naming its exact host:port:
+    `agent-reach configure proxy-allow-plaintext-local <host:port>` or
+    `AGENT_REACH_PROXY_ALLOW_PLAINTEXT_LOCAL`. The environment takes
+    precedence over the saved config, as with the CA fingerprint. Approval
+    only takes effect when the endpoint also resolves to non-global
+    (loopback/private/link-local) addresses; a public endpoint is refused
+    even if listed.
+    """
+    raw = os.environ.get("AGENT_REACH_PROXY_ALLOW_PLAINTEXT_LOCAL", "").strip()
+    saved = ""
+    if not raw:
+        with contextlib.suppress(Exception):
+            from agent_reach.config import Config
+
+            saved = str(Config(read_only=True).get("proxy_allow_plaintext_local") or "").strip()
+    try:
+        if raw:
+            return normalize_plaintext_local_endpoints(raw), "env"
+        if saved:
+            return normalize_plaintext_local_endpoints(saved), "config"
+    except ValueError as exc:
+        from .result import NEED_SETUP, ReachError
+
+        raise ReachError(NEED_SETUP, f"invalid plaintext-local approval: {exc}") from None
+    return (), None
+
+
+def proxy_plaintext_local_endpoints() -> tuple:
+    """Exact host:port endpoints approved for cleartext proxy credentials."""
+    return proxy_plaintext_local_authorization()[0]
+
+
+def format_plaintext_local_endpoints(endpoints) -> str:
+    """Render approved endpoints back to the comma-separated config form."""
+    return ",".join(
+        f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        for host, port in endpoints)
+
+
+def legacy_proxy_ca_db() -> Optional[Path]:
+    """Ordinary-HOME NSS db an older fork version may have imported CAs into.
+
+    The current code only trusts the dedicated browser HOME and never
+    touches ~/.pki/nssdb, so it cannot claim to auto-clear a legacy import:
+    callers surface this as a manual-migration hint instead.
+    """
+    legacy = home_dir() / ".pki" / "nssdb"
+    return legacy if (legacy / "cert9.db").exists() else None
+
+
+def browser_home_dir() -> Path:
+    """Dedicated HOME for the browser process when a proxy CA is authorized.
+
+    Chromium reads its NSS trust database from $HOME/.pki/nssdb, so giving
+    the dedicated browser its own HOME keeps the imported CA out of the
+    user's general NSS database and other same-account programs. Deleting
+    this directory removes the trust again.
+    """
+    return browser_root() / "home"
+
+
+def _proxy_ca_nssdb() -> Path:
+    return browser_home_dir() / ".pki" / "nssdb"
+
+
+def _ca_error(message: str):
+    from .result import NEED_SETUP, ReachError
+
+    return ReachError(
+        NEED_SETUP, message,
+        hint="Check `agent-reach configure proxy-ca-sha256 <SHA-256 fingerprint>` "
+             "and SSL_CERT_FILE, or clear the opt-in with "
+             "`agent-reach configure proxy-ca-sha256 none`. Certificate errors "
+             "are never ignored instead.")
+
+
+def _managed_ca_nicknames(certutil: str, nssdb: Path) -> list:
+    """Nicknames of Reach-managed proxy CAs currently in the dedicated db.
+
+    Raises _ca_error when the database cannot be listed: an unverifiable
+    trust state is never reported as clean.
+    """
+    listed = subprocess.run([certutil, "-d", f"sql:{nssdb}", "-L"],
+                            capture_output=True, timeout=15, text=True)
+    if listed.returncode != 0:
+        raise _ca_error("could not list the dedicated browser NSS database")
+    return re.findall(r"^(reach-proxy-ca-[0-9a-f]+)\s", listed.stdout or "", re.M)
+
+
+def _managed_ca_fingerprint(certutil: str, nssdb: Path, nickname: str):
+    shown = subprocess.run([certutil, "-d", f"sql:{nssdb}", "-L", "-n", nickname],
+                           capture_output=True, timeout=15, text=True)
+    if shown.returncode != 0:
+        return None
+    found = re.search(r"Fingerprint \(SHA-256\):\s*([0-9A-Fa-f:]+)", shown.stdout or "")
+    return normalize_ca_fingerprint(found[1]) if found else None
+
+
+def _delete_managed_ca(certutil: str, nssdb: Path, nickname: str) -> None:
+    result = subprocess.run([certutil, "-d", f"sql:{nssdb}", "-D", "-n", nickname],
+                            capture_output=True, timeout=15, text=True)
+    if result.returncode != 0:
+        raise _ca_error(
+            "could not remove a previously authorized proxy CA from the "
+            "dedicated browser NSS database; trust cleanup is incomplete")
+
+
+def ensure_proxy_ca_trusted() -> bool:
+    """Import the one explicitly authorized proxy CA into the browser NSS db.
+
+    Default off: without a configured SHA-256 fingerprint nothing is
+    imported. With one, exactly the certificate in SSL_CERT_FILE whose
+    DER fingerprint matches is imported into the dedicated browser HOME's
+    NSS database (never the user's ~/.pki/nssdb), the import is verified
+    by reading the fingerprint back, and any failure raises instead of
+    silently continuing or ignoring certificate errors.
+
+    Rotation is closed-loop: after the current CA is verified, every other
+    Reach-managed CA left from a previous authorization is deleted, and the
+    database is listed again to prove only the currently authorized managed
+    CA remains. If an old CA cannot be removed, this raises rather than
+    launching with stale trust. With no fingerprint authorized, any managed
+    CA left from a revoked authorization is removed and verified absent
+    before launch, so revocation is not left sitting in the database.
+    Returns True when a CA was imported/verified, False when none is
+    authorized (after that cleanup).
+    """
+    fingerprint = proxy_ca_fingerprint()
+    if fingerprint is None:
+        remove_proxy_ca_trusted()
+        return False
+    bundle_path = os.environ.get("SSL_CERT_FILE", "")
+    certutil = shutil.which("certutil")
+    if not bundle_path:
+        raise _ca_error("proxy CA trust is authorized but SSL_CERT_FILE is not set")
+    if not certutil:
+        raise _ca_error("proxy CA trust is authorized but certutil is not available")
+    try:
+        bundle = Path(bundle_path).read_text("utf-8", "replace")
+    except OSError as exc:
+        raise _ca_error(f"proxy CA bundle could not be read: {exc.strerror or exc}") from None
+    match = None
+    for certificate in _pem_certificates(bundle):
+        try:
+            der = ssl.PEM_cert_to_DER_cert(certificate)
+        except ValueError:
+            continue
+        if hashlib.sha256(der).hexdigest() == fingerprint:
+            match = certificate
+            break
+    if match is None:
+        raise _ca_error("no certificate in SSL_CERT_FILE matches the authorized "
+                        "proxy CA fingerprint; nothing was imported")
+    nssdb = _proxy_ca_nssdb()
+    nickname = "reach-proxy-ca-" + fingerprint[:16]
+    try:
+        make_private_dir(nssdb)
+        if not (nssdb / "cert9.db").exists():
+            created = subprocess.run([certutil, "-d", f"sql:{nssdb}", "-N", "--empty-password"],
+                                     capture_output=True, timeout=15, text=True)
+            if created.returncode != 0:
+                raise _ca_error("could not create the dedicated browser NSS database")
+        existing = _managed_ca_nicknames(certutil, nssdb)
+        if nickname in existing and _managed_ca_fingerprint(certutil, nssdb, nickname) != fingerprint:
+            # Same nickname, different certificate (stale or colliding):
+            # remove it so the authorized certificate is what gets imported.
+            _delete_managed_ca(certutil, nssdb, nickname)
+            existing.remove(nickname)
+        if nickname not in existing:
+            with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as handle:
+                handle.write(match)
+                temp_path = handle.name
+            try:
+                imported = subprocess.run(
+                    [certutil, "-d", f"sql:{nssdb}", "-A", "-t", "C,,",
+                     "-n", nickname, "-i", temp_path],
+                    capture_output=True, timeout=15, text=True)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.unlink(temp_path)
+            if imported.returncode != 0:
+                raise _ca_error("certutil refused to import the authorized proxy CA")
+        if _managed_ca_fingerprint(certutil, nssdb, nickname) != fingerprint:
+            raise _ca_error("imported proxy CA fingerprint could not be verified; "
+                            "remove the dedicated browser home and retry")
+        # Rotation cleanup: only the currently authorized managed CA may
+        # remain trusted. Unmanaged certificates are not ours to delete.
+        for stale in _managed_ca_nicknames(certutil, nssdb):
+            if stale != nickname:
+                _delete_managed_ca(certutil, nssdb, stale)
+        remaining = _managed_ca_nicknames(certutil, nssdb)
+        if remaining != [nickname]:
+            raise _ca_error(
+                "dedicated browser NSS database does not contain exactly the "
+                "authorized proxy CA after rotation cleanup; refusing to launch")
+    except subprocess.TimeoutExpired:
+        raise _ca_error("certutil timed out while importing the authorized proxy CA") from None
+    return True
+
+
+def remove_proxy_ca_trusted() -> bool:
+    """Remove every Reach-managed proxy CA from the dedicated NSS db.
+
+    Returns True when at least one certificate was removed, False when the
+    database provably holds no managed CA (including no database at all).
+    Raises _ca_error when removal or the post-removal verification fails:
+    a failed cleanup is never reported as revoked.
+    """
+    nssdb = _proxy_ca_nssdb()
+    if not (nssdb / "cert9.db").exists():
+        return False
+    certutil = shutil.which("certutil")
+    if not certutil:
+        raise _ca_error("a dedicated browser NSS database exists but certutil "
+                        "is not available to remove/verify the proxy CA")
+    try:
+        nicknames = _managed_ca_nicknames(certutil, nssdb)
+        for nickname in nicknames:
+            _delete_managed_ca(certutil, nssdb, nickname)
+        remaining = _managed_ca_nicknames(certutil, nssdb)
+    except subprocess.TimeoutExpired:
+        raise _ca_error("certutil timed out while removing the proxy CA") from None
+    if remaining:
+        raise _ca_error("proxy CA removal could not be verified; a managed CA "
+                        "is still present in the dedicated browser NSS database")
+    return bool(nicknames)
+
+
+# ── live-session CA generation ──
+#
+# Removing a CA from the NSS database does not change what an already
+# running browser trusts: Chromium loaded its trust store at startup and
+# existing connections keep the old verification. Revocation/rotation is
+# therefore only in effect once the pre-change session is terminated, and
+# a session launched before the change must never be reused afterwards.
+# Each launch records the authorized fingerprint and the CA config
+# generation it started under; `configure proxy-ca-sha256` bumps the
+# generation when the effective authorization changes and terminates the
+# running session before reporting the change as in effect. The bump
+# also records the fingerprint it belongs to, so a change whose config
+# committed but whose bump failed is detectable as pending and a retry
+# of the same fingerprint converges it instead of shortcutting.
+
+def ca_config_generation(state: Optional[dict] = None) -> int:
+    """Monotonic counter bumped whenever the effective CA authorization changes."""
+    value = (_load_state() if state is None else state).get("ca_config_generation")
+    return value if isinstance(value, int) and value >= 0 else 0
+
+
+# Sentinel distinguishing "caller did not name a fingerprint" from an
+# explicit revocation (fingerprint=None) in bump_ca_config_generation.
+_GENERATION_FINGERPRINT_UNSET = object()
+
+
+def bump_ca_config_generation(fingerprint=_GENERATION_FINGERPRINT_UNSET) -> int:
+    """Advance the CA config generation, recording what it was bumped for.
+
+    ``fingerprint`` is the effective authorization the new generation
+    belongs to (None for a revocation, stored as ""). Recording it in
+    the same state write as the counter lets a later configure tell
+    whether the generation already covers the saved config or a bump is
+    still pending after a committed-but-unbumped change (see
+    ca_generation_pending). Callers that do not name a fingerprint leave
+    the recorded one untouched.
+    """
+    generation = ca_config_generation() + 1
+    changes = {"ca_config_generation": generation}
+    if fingerprint is not _GENERATION_FINGERPRINT_UNSET:
+        changes["ca_generation_fingerprint"] = fingerprint or ""
+    update_state(**changes)
+    return generation
+
+
+def ca_generation_pending(fingerprint, state: Optional[dict] = None) -> bool:
+    """True when the generation does not yet cover ``fingerprint``.
+
+    This is the state left behind when a configure committed the new
+    config but advancing the generation then failed: the saved
+    fingerprint differs from the one the current generation was bumped
+    for. A missing record (state written by an older version) also
+    counts as pending, so the first same-fingerprint configure after an
+    upgrade converges the generation once instead of shortcutting past
+    an unproven state.
+    """
+    state = _load_state() if state is None else state
+    if "ca_generation_fingerprint" not in state:
+        return True
+    return (state.get("ca_generation_fingerprint") or None) != (fingerprint or None)
+
+
+def session_ca_stale() -> bool:
+    """True when a running session predates the current CA authorization.
+
+    Compares the fingerprint/generation recorded at launch against the
+    currently effective authorization. A session with no record (launched
+    by an older version) is treated as stale: its trust state cannot be
+    proven, so it is restarted once rather than reused.
+    """
+    state = _load_state()
+    if "ca_session_fingerprint" not in state:
+        return True
+    if (state.get("ca_session_fingerprint") or None) != proxy_ca_fingerprint():
+        return True
+    return state.get("ca_session_generation") != ca_config_generation(state)
+
+
+def terminate_running_session() -> bool:
+    """Terminate the dedicated watcher/browser session, verified gone.
+
+    Returns True when a session was running and is now stopped (browser
+    closed and watcher exited), False when nothing was running. Raises
+    ReachError when termination cannot be verified — including a watcher
+    that stays alive without a browser, or a debugging port owned by an
+    unmanaged browser — so callers never report a CA change as in effect
+    while a pre-change session may still hold the old trust. Caller holds
+    start_lock(), which also excludes a launch still in progress.
+    """
+    from .result import UPSTREAM_BROKEN, ReachError
+
+    if is_running():
+        _close_for_restart()  # stop() + wait for the watcher; raises if unverified
+        if is_running() or watcher_running():
+            raise ReachError(
+                UPSTREAM_BROKEN,
+                "the dedicated browser session could not be verified stopped; "
+                "the proxy CA change is not in effect for the running session")
+        return True
+    if watcher_running():
+        # Watcher without a browser (exiting, or a Windows idle watcher):
+        # give it a moment to go, then refuse to claim a clean slate.
+        if not wait_for(lambda: not watcher_running(), 5.0, interval=0.1):
+            raise ReachError(
+                UPSTREAM_BROKEN,
+                "a dedicated browser watcher is still running without a "
+                "browser; the proxy CA change cannot be verified in effect "
+                "until it exits")
+        return True
+    return False
 
 
 def browser_root() -> Path:
@@ -144,7 +633,11 @@ def touch() -> None:
     path = _last_used_path()
     # Create-if-missing without a rename: concurrent callers on Windows cannot replace a file another one holds.
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    os.close(fd)
+    try:
+        if sys.platform != "win32" and hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)  # tighten a pre-existing loose file too
+    finally:
+        os.close(fd)
     os.utime(path)
 
 
@@ -197,7 +690,10 @@ def _open_lock(path: Path) -> int:
     make_private_dir(path.parent)
     ledger.remember_path(path, "browser lock")
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    return os.open(path, flags, 0o600)
+    fd = os.open(path, flags, 0o600)
+    if sys.platform != "win32" and hasattr(os, "fchmod"):
+        os.fchmod(fd, 0o600)
+    return fd
 
 
 def try_lock(fd: int) -> bool:
@@ -234,7 +730,15 @@ def _locked(path: Path, wait: float) -> Iterator[None]:
 
 
 def start_lock(wait: float = _LOCK_WAIT):
-    """Serializes launching (and idle-closing) the browser across processes."""
+    """Serializes launching (and idle-closing) the browser across processes.
+
+    Lock ordering (also documented in SECURITY.md and agent_reach.config):
+    ``start_lock`` is always taken before the config transaction lock,
+    never the reverse. ``configure proxy-ca-sha256`` holds this lock and
+    then takes the config transaction lock to persist; ordinary
+    ``configure`` keys and other ``Config`` writers take only the config
+    transaction lock and never this one, so the two cannot deadlock.
+    """
     return _locked(_start_lock_path(), wait)
 
 
@@ -361,7 +865,16 @@ def can_load_extension() -> bool:
     return _load_state().get("backend") == "cloakbrowser" or sys.platform != "win32"
 
 
-def chrome_argv(exe: str, url: str, *, pipe: bool, headless: bool = True) -> List[str]:
+def chrome_argv(exe: str, url: str, *, pipe: bool, headless: bool = True,
+                proxy_server: Optional[str] = None) -> List[str]:
+    """Chrome argv; `proxy_server` overrides the configured proxy endpoint.
+
+    The watcher passes the loopback relay address here for authenticated
+    proxies ("" forces no proxy flag). Without an override only the
+    scheme/host/port of the configured proxy is used: --proxy-server cannot
+    carry credentials or a per-session token, which is exactly why the
+    relay exists and why it cannot authenticate its caller (see SECURITY.md).
+    """
     argv = [
         exe,
         "--remote-debugging-address=127.0.0.1",
@@ -372,6 +885,21 @@ def chrome_argv(exe: str, url: str, *, pipe: bool, headless: bool = True) -> Lis
     ]
     if headless:
         argv += ["--headless=new"]
+    if proxy_server is not None:
+        if proxy_server:
+            argv += [f"--proxy-server={proxy_server}",
+                     "--proxy-bypass-list=localhost;127.0.0.1;[::1]"]
+    else:
+        proxy = browser_proxy()
+        if proxy:
+            # Chrome flags cannot carry proxy credentials; pass only
+            # scheme/host/port. Authenticated proxies must go through the
+            # watcher's relay (proxy_server override) or be refused.
+            parsed = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
+            if parsed.hostname and parsed.port:
+                host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+                argv += [f"--proxy-server={parsed.scheme}://{host}:{parsed.port}",
+                         "--proxy-bypass-list=localhost;127.0.0.1;[::1]"]
     if pipe:
         argv += ["--remote-debugging-pipe", "--enable-unsafe-extension-debugging"]
     if os.environ.get("AGENT_REACH_TEST_MOCK_KEYCHAIN") == "1":
@@ -391,8 +919,9 @@ def extension_version() -> Optional[str]:
 
 
 def refresh_extension(*, upgrade: bool = False) -> dict:
-    """Install or update the OpenCLI extension from the latest OpenCLI release.
+    """Install the pinned OpenCLI extension release (see OPENCLI_* constants).
 
+    The downloaded zip must match the pinned SHA-256 or it is refused.
     Keeps the current copy when GitHub is unreachable; raises only if there is none.
     Returns {"version", "updated"}. A running browser is closed before files change.
     """
@@ -403,7 +932,7 @@ def refresh_extension(*, upgrade: bool = False) -> dict:
         return {"version": current, "updated": False}
     try:
         release = json.loads(_fetch(OPENCLI_RELEASE_API))
-        asset = next(a for a in release.get("assets", []) if _EXTENSION_ASSET_RE.match(a.get("name", "")))
+        asset = next(a for a in release.get("assets", []) if a.get("name") == OPENCLI_EXTENSION_ASSET)
     except Exception as exc:  # noqa: BLE001
         if current:
             return {"version": current, "updated": False}
@@ -418,6 +947,9 @@ def refresh_extension(*, upgrade: bool = False) -> dict:
     try:
         archive = work / "extension.zip"
         _download(asset["browser_download_url"], archive)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        if digest != OPENCLI_EXTENSION_SHA256:
+            raise ValueError(f"extension checksum mismatch: got {digest}, pinned {OPENCLI_EXTENSION_SHA256}")
         unpacked = work / "unpacked"
         unpacked.mkdir()
         _unzip(archive, unpacked)
@@ -425,6 +957,8 @@ def refresh_extension(*, upgrade: bool = False) -> dict:
         if manifest is None:
             raise ValueError("no manifest.json in the extension zip")
         version = json.loads(manifest.read_text("utf-8")).get("version")
+        if version != OPENCLI_EXTENSION_VERSION:
+            raise ValueError(f"extension version {version} != pinned {OPENCLI_EXTENSION_VERSION}")
         if current and version == current:
             update_state(extension_asset=asset["name"], extension_version=version)
             return {"version": version, "updated": False}
@@ -432,6 +966,7 @@ def refresh_extension(*, upgrade: bool = False) -> dict:
             stop()  # never swap files under a running extension; the next launch loads the new one
         shutil.rmtree(extension_dir(), ignore_errors=True)
         os.replace(manifest.parent, extension_dir())
+        tighten_private_tree(extension_dir())
     except ReachError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -463,6 +998,105 @@ def _detach_kwargs() -> dict:
     return {"cwd": str(root), "start_new_session": True}
 
 
+
+_PROXY_ENV_ALL = _PROXY_ENV_VARS + ("REACH_BROWSER_PROXY",)
+
+
+def _watcher_env() -> dict:
+    """Environment for the watcher/browser processes, proxy credentials removed.
+
+    The authenticated proxy URI is handed over through a one-shot 0600 file
+    (see `_write_proxy_handoff`) instead of the process environment, where
+    any same-account process could read it. The authorized CA fingerprint
+    is not a secret and travels as a plain variable so the watcher can
+    give the browser its dedicated HOME.
+    """
+    env = {k: v for k, v in os.environ.items() if k not in _PROXY_ENV_ALL}
+    env["PYTHONPATH"] = str(Path(__file__).parents[2])
+    env["CLOAKBROWSER_AUTO_UPDATE"] = "false"
+    env["REACH_BROWSER_PORT"] = str(CDP_PORT)
+    env["CLOAKBROWSER_CACHE_DIR"] = str(browser_root().parent / "cloak-binaries")
+    fingerprint = proxy_ca_fingerprint()
+    if fingerprint:
+        env["REACH_BROWSER_CA_SHA256"] = fingerprint
+    else:
+        env.pop("REACH_BROWSER_CA_SHA256", None)
+    # Approved cleartext endpoints are not secret; hand the effective
+    # (env-over-config) list to the watcher, which may run under a Python
+    # without yaml and so cannot read the config itself.
+    endpoints = proxy_plaintext_local_endpoints()
+    env.pop("AGENT_REACH_PROXY_ALLOW_PLAINTEXT_LOCAL", None)
+    if endpoints:
+        env["REACH_BROWSER_PROXY_PLAINTEXT_LOCAL"] = format_plaintext_local_endpoints(endpoints)
+    else:
+        env.pop("REACH_BROWSER_PROXY_PLAINTEXT_LOCAL", None)
+    return env
+
+
+def proxy_has_credentials(proxy: str) -> bool:
+    if not proxy:
+        return False
+    parsed = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
+    return bool(parsed.username)
+
+
+def _remove_handoff(path) -> bool:
+    """Delete a proxy credential handoff file; warn (no credential value) on failure.
+
+    Deletion failure is never silently ignored: the file holds the proxy
+    URI with credentials, so a leftover is named on stderr for manual
+    removal and retried by `_cleanup_stale_handoffs` at the next launch.
+    Returns True when the file is gone.
+    """
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"warning: could not delete proxy credential handoff file "
+              f"{path} ({exc.strerror or exc}); it contains proxy "
+              f"credentials — delete it manually", file=sys.stderr, flush=True)
+        return False
+    return True
+
+
+def _cleanup_stale_handoffs() -> None:
+    """Remove handoff files left by an earlier failed deletion, before launch.
+
+    Caller holds start_lock() and no session is running, so any
+    `.proxy-handoff-*` file is a leftover, never a live watcher's. One
+    that still cannot be deleted blocks the launch with an explicit
+    error instead of accumulating credential files unnoticed.
+    """
+    from .result import UPSTREAM_BROKEN, ReachError
+
+    root = browser_root()
+    if not root.is_dir():
+        return
+    for stale in sorted(root.glob(".proxy-handoff-*")):
+        if not _remove_handoff(stale):
+            raise ReachError(
+                UPSTREAM_BROKEN,
+                "a stale proxy credential handoff file could not be "
+                f"deleted ({stale}); refusing to launch until it is "
+                "removed manually")
+
+
+def _write_proxy_handoff(proxy: str) -> Optional[Path]:
+    """Write the proxy URI to a one-shot 0600 file for the watcher to consume."""
+    if not proxy:
+        return None
+    make_private_dir(browser_root())
+    fd, name = tempfile.mkstemp(prefix=".proxy-handoff-", dir=browser_root())
+    try:
+        if sys.platform != "win32" and hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(proxy)
+    except BaseException:
+        _remove_handoff(name)
+        raise
+    return Path(name)
+
+
 def _launch(url: str, *, headless: bool = True) -> None:
     """Start the dedicated browser. Caller holds start_lock().
 
@@ -475,15 +1109,35 @@ def _launch(url: str, *, headless: bool = True) -> None:
 
     if is_running():
         raise ReachError(UPSTREAM_BROKEN, "The dedicated debugging port is already in use; no browser was changed")
+    _cleanup_stale_handoffs()  # recycle leftovers from a failed deletion; explicit error if stuck
     exe = ensure_chrome()
+    ensure_proxy_ca_trusted()
     _prepare_shared_profile()
     make_private_dir(profile_dir())
     from . import state as ledger
     ledger.remember_path(profile_dir(), "dedicated browser profile")
     for name in ("watcher.log", "session.json", "last_used", "watcher.lock", "start.lock", "session.lock"):
         ledger.remember_path(browser_root() / name, "browser lifecycle")
-    update_state(started_at=time.time(), headless=headless)
+    # Record the CA authorization this session starts under, so a later
+    # revocation/rotation can prove the session predates it (see
+    # session_ca_stale) instead of reusing its loaded trust store.
+    update_state(started_at=time.time(), headless=headless,
+                 ca_session_fingerprint=proxy_ca_fingerprint() or "",
+                 ca_session_generation=ca_config_generation())
     if not can_load_extension():
+        # Windows system-Chrome fallback: no watcher owns a relay here, and
+        # --proxy-server cannot carry credentials. Refuse an authenticated
+        # proxy explicitly instead of silently launching without its auth
+        # (which would fail per-site or, worse, look like a direct connect).
+        if proxy_has_credentials(browser_proxy()):
+            from .result import NEED_SETUP
+
+            raise ReachError(
+                NEED_SETUP,
+                "authenticated proxies are not supported by the Windows "
+                "system-Chrome fallback; the browser was not launched",
+                hint="Use the CloakBrowser backend (agent-reach browser setup) "
+                     "or an unauthenticated proxy for this fallback.")
         subprocess.Popen(chrome_argv(exe, url, pipe=False, headless=headless), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, **_detach_kwargs())
         if not wait_for(is_running, START_WAIT):
@@ -494,23 +1148,60 @@ def _launch(url: str, *, headless: bool = True) -> None:
         with contextlib.suppress(ReachError):
             refresh_extension()  # offline: open without it; the OpenCLI wait reports the problem
     # A watcher still exiting from the last browser holds its lock for a moment; the new one waits for it.
-    with open(watcher_log_path(), "wb") as log:
-        proc = subprocess.Popen(
-            [_load_state().get("launcher_python") or sys.executable, "-m", "agent_reach.runtime.browser_watcher",
-             "--launch", url, "--chrome", exe, *(["--cloak"] if _load_state().get("backend") == "cloakbrowser" else []),
-             *([] if headless else ["--headed"])],
-            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-            env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[2]),
-                 "CLOAKBROWSER_AUTO_UPDATE": "false",
-                 "REACH_BROWSER_PROXY": str(Config(read_only=True).get("proxy") or ""),
-                 "REACH_BROWSER_PORT": str(CDP_PORT),
-                 "CLOAKBROWSER_CACHE_DIR": str(browser_root().parent / "cloak-binaries")}, **_detach_kwargs(),
-        )
+    log_fd = os.open(watcher_log_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                     | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    if sys.platform != "win32" and hasattr(os, "fchmod"):
+        os.fchmod(log_fd, 0o600)
+    _launch_env = _watcher_env()
+    _handoff = _write_proxy_handoff(browser_proxy())
+    if _handoff is not None:
+        _launch_env["REACH_BROWSER_PROXY_FILE"] = str(_handoff)
+    proc = None
+    spawn_error = None
+    handoff_left = False
+    try:
+        with os.fdopen(log_fd, "wb") as log:
+            proc = subprocess.Popen(
+                [_load_state().get("launcher_python") or sys.executable, "-m", "agent_reach.runtime.browser_watcher",
+                 "--launch", url, "--chrome", exe, *(["--cloak"] if _load_state().get("backend") == "cloakbrowser" else []),
+                 *([] if headless else ["--headed"])],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                env=_launch_env, **_detach_kwargs(),
+            )
+    except OSError as exc:
+        # Configured proxy + failed spawn is a startup failure, never a
+        # silent direct launch; the credential handoff file is removed by
+        # the finally below either way, and the error raised after it
+        # names any leftover for manual removal.
+        spawn_error = exc
+    finally:
+        # Spawn failure, or a watcher that already exited before taking
+        # over, must not leave the credential handoff on disk. A live
+        # watcher consumes (reads + deletes) it before launching anything;
+        # the failure path below removes any leftover after the wait.
+        # A deletion failure warns (no credential value) and the leftover
+        # is recycled by _cleanup_stale_handoffs at the next launch.
+        if _handoff is not None and (proc is None or proc.poll() is not None):
+            handoff_left = not _remove_handoff(_handoff)
+    if spawn_error is not None:
+        raise ReachError(
+            UPSTREAM_BROKEN,
+            "the Agent Reach browser watcher could not start: "
+            f"{spawn_error.strerror or spawn_error}"
+            + ("; the proxy credential handoff file could not be deleted "
+               "and must be removed manually (see warning)"
+               if handoff_left else "")) from None
     if not wait_for(lambda: is_running() or proc.poll() is not None, START_WAIT, interval=0.2) or not is_running():
+        handoff_left = _handoff is not None and not _remove_handoff(_handoff)
         tail = ""
         with contextlib.suppress(OSError):
-            tail = watcher_log_path().read_text("utf-8", "replace").strip().splitlines()[-1][:300]
-        raise ReachError(UPSTREAM_BROKEN, "the Agent Reach browser did not open" + (f": {tail}" if tail else ""))
+            lines = watcher_log_path().read_text("utf-8", "replace").strip().splitlines()
+            tail = lines[-1][:300] if lines else ""
+        raise ReachError(
+            UPSTREAM_BROKEN,
+            "the Agent Reach browser did not open" + (f": {tail}" if tail else "")
+            + ("; the proxy credential handoff file could not be deleted "
+               "and must be removed manually (see warning)" if handoff_left else ""))
 
 
 def _spawn_watcher() -> None:
@@ -567,10 +1258,16 @@ def start(url: str = "about:blank") -> None:
     with start_lock():
         if is_running():
             _require_owned()
-            if not _load_state().get("headless", False):
+            if session_ca_stale():
+                # Pre-revocation/rotation session: its loaded trust store
+                # predates the current authorization, so even a visible
+                # login window is closed and relaunched under the new one.
+                _close_for_restart()
+            elif not _load_state().get("headless", False):
                 open_url(url)
                 return
-            _close_for_restart()
+            else:
+                _close_for_restart()
         _launch(url, headless=False)
 
 
@@ -578,6 +1275,14 @@ def ensure_running(context: Optional[str] = None) -> None:
     """Prepare/reopen the shared browser; repair one lost Bridge connection."""
     from .clock import off_the_clock
     from .result import NEED_SETUP, UPSTREAM_BROKEN, ReachError
+    if is_running() and session_ca_stale():
+        # Never reuse a session launched before a CA revocation/rotation:
+        # it still trusts what it loaded at startup. Close it (verified)
+        # and fall through to a fresh launch under the current
+        # authorization; failure to close is an explicit error, not reuse.
+        with start_lock():
+            if is_running() and session_ca_stale():
+                _close_for_restart()
     if is_running():
         _require_owned()  # a visible login window is used as-is, never closed for a query
         own = dedicated_context()
@@ -592,10 +1297,12 @@ def ensure_running(context: Optional[str] = None) -> None:
     touch()
     def ready():
         return is_running() and context in connected_contexts()
-    if ready():
+    if ready() and not session_ca_stale():
         return
     with off_the_clock():
         with start_lock():
+            if is_running() and session_ca_stale():
+                _close_for_restart()  # became stale while waiting for the lock
             if can_load_extension() and is_running() and not watcher_running():
                 stop()  # only a verified Reach-owned orphan may be replaced
             if not is_running():
@@ -863,7 +1570,8 @@ def setup(*, retry_cloak: bool = False, headless: bool = True) -> dict:
         with start_lock():
             state = _load_state()
             visible = is_running() and state.get("headless") is False
-            if (is_running() and watcher_running() and state.get("running_backend") == state.get("backend")
+            if (is_running() and watcher_running() and not session_ca_stale()
+                    and state.get("running_backend") == state.get("backend")
                     and (state.get("headless") == headless or visible)):
                 if bind()["status"] == "ready":
                     return status()
