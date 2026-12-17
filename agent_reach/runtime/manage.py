@@ -1065,8 +1065,21 @@ def configure(key: str, value: str) -> dict:
     elif key == "proxy-ca-sha256":
         # Explicit opt-in for trusting one proxy CA in the dedicated
         # browser only; "none" revokes it. The environment variable takes
-        # precedence over this saved value, so results name the effective
-        # source and warn when an env authorization survives a config clear.
+        # precedence over this saved value, so results distinguish clearing
+        # the saved config from revoking the *effective* authorization:
+        # while an env fingerprint is set, a config change changes nothing
+        # effective and is reported as such, never as revoked.
+        #
+        # A running watcher/browser loaded its trust store at startup, so
+        # removing the CA from the NSS database alone does not revoke it
+        # for that session. When the effective authorization changes (or
+        # revocation is requested), the pre-change session is terminated
+        # and verified gone, the managed CAs are removed and verified
+        # absent, and the CA config generation is bumped so no later
+        # ensure_running can reuse a pre-change instance — all under
+        # start_lock, before success is reported. Any failure raises with
+        # the saved opt-in unchanged; "cleared"/"revoked" is never
+        # reported for trust that may still be live.
         from . import browser
 
         try:
@@ -1081,28 +1094,71 @@ def configure(key: str, value: str) -> dict:
                 "current code never touches that database and does not "
                 "auto-clear it — inspect/remove those certificates manually "
                 "(e.g. certutil -d sql:<path> -L / -D) if they are not wanted")
-        if parsed is None:
-            # Remove and verify first: if cleanup fails this raises and the
-            # saved opt-in stays, so "cleared" is never reported for a CA
-            # that is still trusted.
-            removed = browser.remove_proxy_ca_trusted()
-            Config().delete(CONFIG_KEYS[key])
-            result.update(cleared=True, ca_removed=removed, ca_verified_absent=True)
-            env_fingerprint, env_source = browser.proxy_ca_authorization()
-            if env_source == "env" and env_fingerprint:
-                result["env_override"] = True
-                result["warning"] = (
-                    "AGENT_REACH_PROXY_CA_SHA256 still authorizes a proxy CA "
-                    "and takes precedence over the cleared config; unset it "
-                    "to fully revoke")
-            return result
-        Config().set(CONFIG_KEYS[key], parsed)
-        _, effective_source = browser.proxy_ca_authorization()
-        result["effective_source"] = effective_source
-        if effective_source == "env":
+        effective_before, source_before = browser.proxy_ca_authorization()
+        env_present = source_before == "env"
+        env_fingerprint = effective_before if env_present else None
+        if env_present and env_fingerprint:
+            # Env authorization survives any config change: save/clear the
+            # config only, leave the session and NSS database under the
+            # still-effective env authorization, and say so plainly.
+            if parsed is None:
+                Config().delete(CONFIG_KEYS[key])
+                result["cleared"] = True
+            else:
+                Config().set(CONFIG_KEYS[key], parsed)
+            result.update(effective_source="env", effective_changed=False,
+                          env_override=True, revoked_effective=False,
+                          session_terminated=False)
             result["warning"] = (
-                "AGENT_REACH_PROXY_CA_SHA256 is set and takes precedence "
-                "over the saved fingerprint")
+                "AGENT_REACH_PROXY_CA_SHA256 still authorizes a proxy CA "
+                "and takes precedence over the saved config; only the "
+                "config was changed — the effective authorization is NOT "
+                "revoked or rotated, and any running browser session "
+                "remains under the env authorization. Unset "
+                "AGENT_REACH_PROXY_CA_SHA256 and re-run to revoke")
+            return result
+        if env_present and parsed is not None:
+            # Env is set to "none" (opt-in disabled): saving a fingerprint
+            # is not effective while the env var stands.
+            Config().set(CONFIG_KEYS[key], parsed)
+            result.update(effective_source="env", effective_changed=False,
+                          env_override=True, revoked_effective=False,
+                          session_terminated=False)
+            result["warning"] = (
+                "AGENT_REACH_PROXY_CA_SHA256=none disables the proxy CA "
+                "opt-in and takes precedence over the saved fingerprint; "
+                "the saved value is not in effect")
+            return result
+        # No env fingerprint in the way (env absent, or env=none with a
+        # revocation request): this change is the effective one.
+        if parsed is not None and parsed == effective_before:
+            Config().set(CONFIG_KEYS[key], parsed)
+            result.update(effective_source="config", effective_changed=False,
+                          session_terminated=False)
+            return result
+        with browser.start_lock():
+            terminated = browser.terminate_running_session()
+            removed = browser.remove_proxy_ca_trusted()
+            browser.bump_ca_config_generation()
+            if parsed is None:
+                Config().delete(CONFIG_KEYS[key])
+                result.update(cleared=True, revoked_effective=True)
+            else:
+                Config().set(CONFIG_KEYS[key], parsed)
+                result["revoked_effective"] = False
+            result.update(
+                effective_source="env" if env_present else
+                ("config" if parsed is not None else None),
+                effective_changed=True,
+                session_terminated=terminated,
+                no_running_session=not browser.is_running()
+                and not browser.watcher_running(),
+                ca_removed=removed, ca_verified_absent=True)
+            if parsed is not None:
+                result["note"] = (
+                    "previous session terminated and its managed CA "
+                    "removed; the new fingerprint is imported and verified "
+                    "at the next browser launch")
         return result
     elif key == "proxy-allow-plaintext-local":
         # Explicit opt-in for cleartext Basic credentials to one exact

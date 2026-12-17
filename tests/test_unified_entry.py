@@ -401,12 +401,20 @@ def fake_browser(monkeypatch, tmp_path):
     from agent_reach.runtime import browser
 
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("AGENT_REACH_PROXY_CA_SHA256", raising=False)
     monkeypatch.setattr(browser, "can_load_extension", lambda: True)  # the macOS/Linux path; Windows has its own test
     state = {"contexts": ["daily"], "running": True, "opened": [], "launches": 0, "launch_delay": 0.0,
              "watched": False}
+    # The initially running browser was launched under the current CA
+    # authorization (a real _launch records this; without the record the
+    # session is treated as pre-revocation and restarted, by design).
+    browser.update_state(ca_session_fingerprint=browser.proxy_ca_fingerprint() or "",
+                         ca_session_generation=browser.ca_config_generation())
 
     def fake_launch(url, *, headless=True):
-        browser.update_state(headless=headless)
+        browser.update_state(headless=headless,
+                             ca_session_fingerprint=browser.proxy_ca_fingerprint() or "",
+                             ca_session_generation=browser.ca_config_generation())
         state["launches"] += 1
         time.sleep(state["launch_delay"])
         state["running"] = True

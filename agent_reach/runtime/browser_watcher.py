@@ -119,9 +119,16 @@ def _consume_proxy_handoff() -> Optional[str]:
     absent handoff (no proxy configured) returns None. The legacy
     REACH_BROWSER_PROXY variable (popped so child processes do not inherit
     it) is held to the same rule for direct/test invocation.
+
+    Deletion failure is not ignored either: the file holds proxy
+    credentials, so a failed unlink warns without the credential value
+    and refuses the launch; the parent retries the deletion on its
+    failure path and `_cleanup_stale_handoffs` recycles any leftover at
+    the next launch (blocking it explicitly if still undeletable).
     """
     path = os.environ.pop("REACH_BROWSER_PROXY_FILE", None)
     if path is not None:
+        delete_error = None
         try:
             with open(path, encoding="utf-8") as handle:
                 value = handle.read().strip()
@@ -130,8 +137,20 @@ def _consume_proxy_handoff() -> Optional[str]:
                 "configured proxy handoff could not be read; refusing to "
                 "launch the browser without the configured proxy") from exc
         finally:
-            with contextlib.suppress(OSError):
+            try:
                 os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                delete_error = exc
+                print(f"warning: could not delete proxy credential handoff "
+                      f"file {path} ({exc.strerror or exc}); it contains "
+                      f"proxy credentials — delete it manually",
+                      file=sys.stderr, flush=True)
+        if delete_error is not None:
+            raise ProxyRelayError(
+                "proxy credential handoff file could not be deleted after "
+                "reading; refusing to launch with credentials left on disk")
         if not value:
             raise ProxyRelayError(
                 "configured proxy handoff was empty; refusing to launch "

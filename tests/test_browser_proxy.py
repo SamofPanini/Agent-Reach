@@ -451,11 +451,22 @@ def test_configure_ca_clear_warns_about_env_override(isolated_home, monkeypatch)
     from agent_reach.config import Config
     from agent_reach.runtime import manage
 
-    monkeypatch.setattr(browser, "remove_proxy_ca_trusted", lambda: True)
+    # Env authorization still effective: clearing the config must not
+    # terminate the session, strip the NSS database, or claim revocation.
+    monkeypatch.setattr(browser, "remove_proxy_ca_trusted",
+                        lambda: (_ for _ in ()).throw(AssertionError("NSS touched")))
+    monkeypatch.setattr(browser, "terminate_running_session",
+                        lambda: (_ for _ in ()).throw(AssertionError("session touched")))
     monkeypatch.setenv("AGENT_REACH_PROXY_CA_SHA256", "c" * 64)
     result = manage.configure("proxy-ca-sha256", "none")
-    assert result["cleared"] is True and result["ca_verified_absent"] is True
-    assert result["env_override"] is True and "AGENT_REACH_PROXY_CA_SHA256" in result["warning"]
+    assert result["cleared"] is True
+    assert result["revoked_effective"] is False
+    assert result["effective_changed"] is False
+    assert result["session_terminated"] is False
+    assert "ca_verified_absent" not in result
+    assert result["env_override"] is True
+    assert "AGENT_REACH_PROXY_CA_SHA256" in result["warning"]
+    assert "NOT" in result["warning"] and "revoked" in result["warning"]
     assert Config(read_only=True).get("proxy_ca_sha256") is None
 
 
@@ -717,3 +728,197 @@ def test_watcher_env_carries_plaintext_approval_without_credentials(_home, monke
     env = browser._watcher_env()
     assert env["REACH_BROWSER_PROXY_PLAINTEXT_LOCAL"] == "127.0.0.1:7890"
     assert not any("secret" in v for v in env.values())
+
+
+# ── Dot AR-01 v4: live-session revocation, handoff deletion failure ──
+
+def test_configure_ca_revoke_terminates_running_session(isolated_home, monkeypatch):
+    from agent_reach.config import Config
+    from agent_reach.runtime import manage
+
+    monkeypatch.delenv("AGENT_REACH_PROXY_CA_SHA256", raising=False)
+    manage.configure("proxy-ca-sha256", "a" * 64)
+    generation_before = browser.ca_config_generation()
+    calls = []
+    monkeypatch.setattr(browser, "terminate_running_session",
+                        lambda: calls.append("terminate") or True)
+    monkeypatch.setattr(browser, "remove_proxy_ca_trusted",
+                        lambda: calls.append("remove") or True)
+    monkeypatch.setattr(browser, "is_running", lambda: False)
+    monkeypatch.setattr(browser, "watcher_running", lambda: False)
+    result = manage.configure("proxy-ca-sha256", "none")
+    # Session terminated before NSS cleanup, both before success is reported.
+    assert calls == ["terminate", "remove"]
+    assert result["cleared"] is True and result["revoked_effective"] is True
+    assert result["session_terminated"] is True
+    assert result["no_running_session"] is True
+    assert result["ca_verified_absent"] is True
+    assert Config(read_only=True).get("proxy_ca_sha256") is None
+    assert browser.ca_config_generation() == generation_before + 1
+
+
+def test_configure_ca_rotation_terminates_and_clears_old(isolated_home, monkeypatch):
+    from agent_reach.config import Config
+    from agent_reach.runtime import manage
+
+    monkeypatch.delenv("AGENT_REACH_PROXY_CA_SHA256", raising=False)
+    manage.configure("proxy-ca-sha256", "a" * 64)
+    monkeypatch.setattr(browser, "terminate_running_session", lambda: True)
+    monkeypatch.setattr(browser, "remove_proxy_ca_trusted", lambda: True)
+    monkeypatch.setattr(browser, "is_running", lambda: False)
+    monkeypatch.setattr(browser, "watcher_running", lambda: False)
+    result = manage.configure("proxy-ca-sha256", "b" * 64)
+    assert result["effective_changed"] is True
+    assert result["session_terminated"] is True
+    assert result["ca_verified_absent"] is True
+    assert Config(read_only=True).get("proxy_ca_sha256") == "b" * 64
+    # Re-setting the same fingerprint is not a rotation: no termination.
+    monkeypatch.setattr(browser, "terminate_running_session",
+                        lambda: (_ for _ in ()).throw(AssertionError("terminated")))
+    result = manage.configure("proxy-ca-sha256", "b" * 64)
+    assert result["effective_changed"] is False
+
+
+def test_configure_ca_revoke_termination_failure_not_reported(isolated_home, monkeypatch):
+    from agent_reach.config import Config
+    from agent_reach.runtime import manage
+    from agent_reach.runtime.result import ReachError
+
+    monkeypatch.delenv("AGENT_REACH_PROXY_CA_SHA256", raising=False)
+    manage.configure("proxy-ca-sha256", "a" * 64)
+    generation_before = browser.ca_config_generation()
+
+    def boom():
+        raise ReachError("UPSTREAM_BROKEN", "session could not be verified stopped")
+
+    monkeypatch.setattr(browser, "terminate_running_session", boom)
+    monkeypatch.setattr(browser, "remove_proxy_ca_trusted",
+                        lambda: (_ for _ in ()).throw(AssertionError("NSS touched")))
+    with pytest.raises(ReachError, match="verified stopped"):
+        manage.configure("proxy-ca-sha256", "none")
+    # Nothing claimed or changed: saved opt-in and generation untouched.
+    assert Config(read_only=True).get("proxy_ca_sha256") == "a" * 64
+    assert browser.ca_config_generation() == generation_before
+
+
+def test_terminate_running_session_verifies_gone(_home, monkeypatch):
+    from agent_reach.runtime.result import ReachError
+
+    state = {"running": True, "watcher": True}
+    monkeypatch.setattr(browser, "is_running", lambda: state["running"])
+    monkeypatch.setattr(browser, "watcher_running", lambda: state["watcher"])
+    monkeypatch.setattr(browser, "_close_for_restart",
+                        lambda: state.update(running=False, watcher=False))
+    assert browser.terminate_running_session() is True
+    assert browser.terminate_running_session() is False  # nothing running
+    # Watcher alive without a browser and not exiting: explicit failure.
+    state.update(running=False, watcher=True)
+    monkeypatch.setattr(browser, "wait_for", lambda *a, **k: False)
+    with pytest.raises(ReachError, match="watcher is still running"):
+        browser.terminate_running_session()
+
+
+def test_session_ca_stale_generation_and_legacy(_home, monkeypatch):
+    _fake_config(monkeypatch, {"proxy_ca_sha256": "a" * 64})
+    monkeypatch.delenv("AGENT_REACH_PROXY_CA_SHA256", raising=False)
+    assert browser.session_ca_stale() is True  # no launch record (legacy)
+    browser.update_state(ca_session_fingerprint="a" * 64,
+                         ca_session_generation=browser.ca_config_generation())
+    assert browser.session_ca_stale() is False
+    browser.bump_ca_config_generation()  # revocation/rotation happened
+    assert browser.session_ca_stale() is True
+    browser.update_state(ca_session_fingerprint="b" * 64,
+                         ca_session_generation=browser.ca_config_generation())
+    assert browser.session_ca_stale() is True  # fingerprint rotated
+
+
+def test_ensure_running_never_reuses_pre_revocation_session(_home, monkeypatch):
+    _fake_config(monkeypatch, {})  # authorization revoked: no fingerprint
+    monkeypatch.delenv("AGENT_REACH_PROXY_CA_SHA256", raising=False)
+    browser.update_state(ca_session_fingerprint="a" * 64,
+                         ca_session_generation=0)
+    browser.bump_ca_config_generation()
+    state = {"running": True}
+    calls = []
+    monkeypatch.setattr(browser, "is_running", lambda: state["running"])
+    monkeypatch.setattr(browser, "watcher_running", lambda: False)
+    monkeypatch.setattr(browser, "_require_owned", lambda: None)
+    monkeypatch.setattr(browser, "bound_context", lambda: "ctx")
+    monkeypatch.setattr(browser, "dedicated_context", lambda: "ctx")
+    monkeypatch.setattr(browser, "connected_contexts",
+                        lambda: ["ctx"] if state["running"] else [])
+    monkeypatch.setattr(browser, "can_load_extension", lambda: True)
+
+    def close():
+        calls.append("close")
+        state["running"] = False
+
+    def launch(url, headless=True):
+        calls.append("launch")
+        state["running"] = True
+        browser.update_state(ca_session_fingerprint="",
+                             ca_session_generation=browser.ca_config_generation())
+
+    monkeypatch.setattr(browser, "_close_for_restart", close)
+    monkeypatch.setattr(browser, "_launch", launch)
+    browser.ensure_running()
+    assert calls == ["close", "launch"]  # old instance closed, not reused
+    # A fresh session under the current authorization is reused as before.
+    calls.clear()
+    browser.ensure_running()
+    assert calls == []
+
+
+def test_ensure_proxy_ca_trusted_revoked_cleans_nss(_home, monkeypatch):
+    fake = _FakeCertutil({"reach-proxy-ca-" + "a" * 16: "a" * 64,
+                          "someone-elses-ca": "b" * 64})
+    _fake_config(monkeypatch, "http://127.0.0.1:7890")
+    monkeypatch.delenv("AGENT_REACH_PROXY_CA_SHA256", raising=False)
+    monkeypatch.setattr(browser.shutil, "which", lambda name: "/usr/bin/certutil")
+    monkeypatch.setattr(browser.subprocess, "run", fake.run)
+    nssdb = browser._proxy_ca_nssdb()
+    nssdb.mkdir(parents=True)
+    (nssdb / "cert9.db").touch()
+    assert browser.ensure_proxy_ca_trusted() is False
+    assert list(fake.db) == ["someone-elses-ca"]  # managed CA verified gone
+
+
+def test_handoff_delete_failure_warns_without_secret_and_refuses(_home, monkeypatch, capsys):
+    from agent_reach.runtime import browser_watcher
+
+    path = browser._write_proxy_handoff("http://user:secret@127.0.0.1:7890")
+    monkeypatch.setenv("REACH_BROWSER_PROXY_FILE", str(path))
+    with monkeypatch.context() as m:
+        m.setattr(browser_watcher.os, "unlink",
+                  lambda p: (_ for _ in ()).throw(PermissionError("denied")))
+        with pytest.raises(browser_watcher.ProxyRelayError, match="could not be deleted"):
+            browser_watcher._consume_proxy_handoff()
+    err = capsys.readouterr().err
+    assert "could not delete proxy credential handoff" in err
+    assert str(path) in err and "secret" not in err
+    assert path.exists()  # leftover is named, not silently dropped
+    path.unlink()
+
+
+def test_stale_handoff_recycled_and_undeletable_blocks_launch(_home, monkeypatch, capsys):
+    from agent_reach.runtime.result import ReachError
+
+    root = browser.browser_root()
+    root.mkdir(parents=True)
+    stale = root / ".proxy-handoff-stale"
+    stale.write_text("http://user:secret@127.0.0.1:7890")
+    browser._cleanup_stale_handoffs()
+    assert not stale.exists()
+    # Undeletable leftover: warning without the credential, launch refused.
+    stale.write_text("http://user:secret@127.0.0.1:7890")
+    with monkeypatch.context() as m:
+        m.setattr(browser.Path, "unlink",
+                  lambda self, missing_ok=False: (_ for _ in ()).throw(
+                      PermissionError("denied")))
+        assert browser._remove_handoff(stale) is False
+        with pytest.raises(ReachError, match="stale proxy credential handoff"):
+            browser._cleanup_stale_handoffs()
+    err = capsys.readouterr().err
+    assert "could not delete proxy credential handoff" in err
+    assert "secret" not in err
+    stale.unlink()

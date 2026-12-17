@@ -92,15 +92,29 @@ in our release notes unless anonymity is requested.
   never the user's general `~/.pki/nssdb`; the import is verified by
   reading the fingerprint back, and any failure aborts the browser launch
   with an explicit error. Certificate errors are never ignored instead.
-- **CA rotation and revocation are closed-loop.** When a new fingerprint
-  is authorized, the next launch imports/verifies it, deletes every other
-  Reach-managed CA from the dedicated database, and lists the database
-  again to prove only the currently authorized managed CA remains; if an
-  old CA cannot be removed, launch is refused rather than continuing with
-  stale trust. `agent-reach configure proxy-ca-sha256 none` removes the
-  managed certificates and verifies none remain before reporting
-  `cleared`; a cleanup failure is reported as an error and the saved
-  opt-in is kept, never reported as revoked. Deleting
+- **CA rotation and revocation are closed-loop, including live
+  sessions.** A running browser loaded its trust store at startup, so
+  deleting a CA from the NSS database alone does not revoke it for that
+  session. `agent-reach configure proxy-ca-sha256 <new fingerprint>` and
+  `... none` therefore terminate the running watcher/browser session and
+  verify it is gone, remove the managed certificates and verify none
+  remain, and bump a CA config generation recorded at each launch — all
+  before reporting success; `ensure_running`/`browser setup`/explicit
+  start never reuse a session launched under a previous fingerprint or
+  generation (including a pre-upgrade session with no record), they
+  close and relaunch it, and failure to close is an explicit error, not
+  reuse. The next launch imports/verifies the newly authorized
+  fingerprint, deletes every other Reach-managed CA, and lists the
+  database again to prove only the currently authorized managed CA
+  remains; with no fingerprint authorized, launch first removes and
+  verifies absent any managed CA left from a revoked authorization. If
+  an old CA cannot be removed, launch/configure is refused rather than
+  continuing with stale trust, and a cleanup failure keeps the saved
+  opt-in, never reported as revoked. Clearing the saved config while
+  `AGENT_REACH_PROXY_CA_SHA256` still authorizes a CA is reported as a
+  config-only change (`revoked_effective: false`, env warning): the
+  effective authorization and any running session remain under the env
+  value until it is unset and revocation is re-run. Deleting
   `~/.agent-reach/browser/home` entirely also removes the trust. An older
   fork version may have imported CAs into the ordinary HOME's
   `~/.pki/nssdb`; current code never touches that database and does not
@@ -123,7 +137,16 @@ in our release notes unless anonymity is requested.
   configured but the handoff cannot be delivered or read (spawn failure,
   unreadable or empty handoff file), startup fails explicitly and the
   handoff file is cleaned up — the browser is never launched directly as
-  a silent fallback. The relay accepts `CONNECT` to ports
+  a silent fallback. Handoff deletion failure is never silently ignored:
+  the watcher refuses to launch if it cannot delete the file after
+  reading it, the parent retries deletion on its failure paths, and both
+  warn with the file path but never the credential value. Any leftover
+  `.proxy-handoff-*` file is recycled (deleted) at the next launch
+  before a new handoff is written; one that still cannot be deleted
+  blocks that launch with an explicit error naming the file for manual
+  removal, rather than accumulating credential files unnoticed. This is
+  best-effort cleanup with explicit failure, not a guarantee against a
+  filesystem that refuses deletion. The relay accepts `CONNECT` to ports
   80/443/8080/8443 only, caps concurrent connections, applies
   handshake/connect/idle timeouts, and lives only as long as the browser
   session. The POSIX system-Chrome pipe fallback uses the same relay;
@@ -156,3 +179,7 @@ in our release notes unless anonymity is requested.
   same-account or same-network-namespace processes; that environment is
   outside the supported boundary. The relay is a local auth gateway for
   one browser, not an isolation boundary against local processes.
+  Acceptance of this batch is scoped to a dedicated, isolated
+  environment (single user, no untrusted local processes in the same
+  network namespace); shared-host use with real credentials remains
+  unsupported and is not claimed safe by the CA/handoff fixes above.

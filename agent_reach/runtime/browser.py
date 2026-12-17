@@ -344,11 +344,15 @@ def ensure_proxy_ca_trusted() -> bool:
     Reach-managed CA left from a previous authorization is deleted, and the
     database is listed again to prove only the currently authorized managed
     CA remains. If an old CA cannot be removed, this raises rather than
-    launching with stale trust. Returns True when a CA was
-    imported/verified, False when not needed.
+    launching with stale trust. With no fingerprint authorized, any managed
+    CA left from a revoked authorization is removed and verified absent
+    before launch, so revocation is not left sitting in the database.
+    Returns True when a CA was imported/verified, False when none is
+    authorized (after that cleanup).
     """
     fingerprint = proxy_ca_fingerprint()
-    if fingerprint is None or not browser_proxy():
+    if fingerprint is None:
+        remove_proxy_ca_trusted()
         return False
     bundle_path = os.environ.get("SSL_CERT_FILE", "")
     certutil = shutil.which("certutil")
@@ -445,6 +449,80 @@ def remove_proxy_ca_trusted() -> bool:
         raise _ca_error("proxy CA removal could not be verified; a managed CA "
                         "is still present in the dedicated browser NSS database")
     return bool(nicknames)
+
+
+# ── live-session CA generation ──
+#
+# Removing a CA from the NSS database does not change what an already
+# running browser trusts: Chromium loaded its trust store at startup and
+# existing connections keep the old verification. Revocation/rotation is
+# therefore only in effect once the pre-change session is terminated, and
+# a session launched before the change must never be reused afterwards.
+# Each launch records the authorized fingerprint and the CA config
+# generation it started under; `configure proxy-ca-sha256` bumps the
+# generation when the effective authorization changes and terminates the
+# running session before reporting the change as in effect.
+
+def ca_config_generation(state: Optional[dict] = None) -> int:
+    """Monotonic counter bumped whenever the effective CA authorization changes."""
+    value = (_load_state() if state is None else state).get("ca_config_generation")
+    return value if isinstance(value, int) and value >= 0 else 0
+
+
+def bump_ca_config_generation() -> int:
+    generation = ca_config_generation() + 1
+    update_state(ca_config_generation=generation)
+    return generation
+
+
+def session_ca_stale() -> bool:
+    """True when a running session predates the current CA authorization.
+
+    Compares the fingerprint/generation recorded at launch against the
+    currently effective authorization. A session with no record (launched
+    by an older version) is treated as stale: its trust state cannot be
+    proven, so it is restarted once rather than reused.
+    """
+    state = _load_state()
+    if "ca_session_fingerprint" not in state:
+        return True
+    if (state.get("ca_session_fingerprint") or None) != proxy_ca_fingerprint():
+        return True
+    return state.get("ca_session_generation") != ca_config_generation(state)
+
+
+def terminate_running_session() -> bool:
+    """Terminate the dedicated watcher/browser session, verified gone.
+
+    Returns True when a session was running and is now stopped (browser
+    closed and watcher exited), False when nothing was running. Raises
+    ReachError when termination cannot be verified — including a watcher
+    that stays alive without a browser, or a debugging port owned by an
+    unmanaged browser — so callers never report a CA change as in effect
+    while a pre-change session may still hold the old trust. Caller holds
+    start_lock(), which also excludes a launch still in progress.
+    """
+    from .result import UPSTREAM_BROKEN, ReachError
+
+    if is_running():
+        _close_for_restart()  # stop() + wait for the watcher; raises if unverified
+        if is_running() or watcher_running():
+            raise ReachError(
+                UPSTREAM_BROKEN,
+                "the dedicated browser session could not be verified stopped; "
+                "the proxy CA change is not in effect for the running session")
+        return True
+    if watcher_running():
+        # Watcher without a browser (exiting, or a Windows idle watcher):
+        # give it a moment to go, then refuse to claim a clean slate.
+        if not wait_for(lambda: not watcher_running(), 5.0, interval=0.1):
+            raise ReachError(
+                UPSTREAM_BROKEN,
+                "a dedicated browser watcher is still running without a "
+                "browser; the proxy CA change cannot be verified in effect "
+                "until it exits")
+        return True
+    return False
 
 
 def browser_root() -> Path:
@@ -916,6 +994,46 @@ def proxy_has_credentials(proxy: str) -> bool:
     return bool(parsed.username)
 
 
+def _remove_handoff(path) -> bool:
+    """Delete a proxy credential handoff file; warn (no credential value) on failure.
+
+    Deletion failure is never silently ignored: the file holds the proxy
+    URI with credentials, so a leftover is named on stderr for manual
+    removal and retried by `_cleanup_stale_handoffs` at the next launch.
+    Returns True when the file is gone.
+    """
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"warning: could not delete proxy credential handoff file "
+              f"{path} ({exc.strerror or exc}); it contains proxy "
+              f"credentials — delete it manually", file=sys.stderr, flush=True)
+        return False
+    return True
+
+
+def _cleanup_stale_handoffs() -> None:
+    """Remove handoff files left by an earlier failed deletion, before launch.
+
+    Caller holds start_lock() and no session is running, so any
+    `.proxy-handoff-*` file is a leftover, never a live watcher's. One
+    that still cannot be deleted blocks the launch with an explicit
+    error instead of accumulating credential files unnoticed.
+    """
+    from .result import UPSTREAM_BROKEN, ReachError
+
+    root = browser_root()
+    if not root.is_dir():
+        return
+    for stale in sorted(root.glob(".proxy-handoff-*")):
+        if not _remove_handoff(stale):
+            raise ReachError(
+                UPSTREAM_BROKEN,
+                "a stale proxy credential handoff file could not be "
+                f"deleted ({stale}); refusing to launch until it is "
+                "removed manually")
+
+
 def _write_proxy_handoff(proxy: str) -> Optional[Path]:
     """Write the proxy URI to a one-shot 0600 file for the watcher to consume."""
     if not proxy:
@@ -928,8 +1046,7 @@ def _write_proxy_handoff(proxy: str) -> Optional[Path]:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(proxy)
     except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(name)
+        _remove_handoff(name)
         raise
     return Path(name)
 
@@ -946,6 +1063,7 @@ def _launch(url: str, *, headless: bool = True) -> None:
 
     if is_running():
         raise ReachError(UPSTREAM_BROKEN, "The dedicated debugging port is already in use; no browser was changed")
+    _cleanup_stale_handoffs()  # recycle leftovers from a failed deletion; explicit error if stuck
     exe = ensure_chrome()
     ensure_proxy_ca_trusted()
     _prepare_shared_profile()
@@ -954,7 +1072,12 @@ def _launch(url: str, *, headless: bool = True) -> None:
     ledger.remember_path(profile_dir(), "dedicated browser profile")
     for name in ("watcher.log", "session.json", "last_used", "watcher.lock", "start.lock", "session.lock"):
         ledger.remember_path(browser_root() / name, "browser lifecycle")
-    update_state(started_at=time.time(), headless=headless)
+    # Record the CA authorization this session starts under, so a later
+    # revocation/rotation can prove the session predates it (see
+    # session_ca_stale) instead of reusing its loaded trust store.
+    update_state(started_at=time.time(), headless=headless,
+                 ca_session_fingerprint=proxy_ca_fingerprint() or "",
+                 ca_session_generation=ca_config_generation())
     if not can_load_extension():
         # Windows system-Chrome fallback: no watcher owns a relay here, and
         # --proxy-server cannot carry credentials. Refuse an authenticated
@@ -1008,18 +1131,21 @@ def _launch(url: str, *, headless: bool = True) -> None:
         # over, must not leave the credential handoff on disk. A live
         # watcher consumes (reads + deletes) it before launching anything;
         # the failure path below removes any leftover after the wait.
+        # A deletion failure warns (no credential value) and the leftover
+        # is recycled by _cleanup_stale_handoffs at the next launch.
         if _handoff is not None and (proc is None or proc.poll() is not None):
-            with contextlib.suppress(OSError):
-                _handoff.unlink()
+            _remove_handoff(_handoff)
     if not wait_for(lambda: is_running() or proc.poll() is not None, START_WAIT, interval=0.2) or not is_running():
-        if _handoff is not None:
-            with contextlib.suppress(OSError):
-                _handoff.unlink()
+        handoff_left = _handoff is not None and not _remove_handoff(_handoff)
         tail = ""
         with contextlib.suppress(OSError):
             lines = watcher_log_path().read_text("utf-8", "replace").strip().splitlines()
             tail = lines[-1][:300] if lines else ""
-        raise ReachError(UPSTREAM_BROKEN, "the Agent Reach browser did not open" + (f": {tail}" if tail else ""))
+        raise ReachError(
+            UPSTREAM_BROKEN,
+            "the Agent Reach browser did not open" + (f": {tail}" if tail else "")
+            + ("; the proxy credential handoff file could not be deleted "
+               "and must be removed manually (see warning)" if handoff_left else ""))
 
 
 def _spawn_watcher() -> None:
@@ -1076,10 +1202,16 @@ def start(url: str = "about:blank") -> None:
     with start_lock():
         if is_running():
             _require_owned()
-            if not _load_state().get("headless", False):
+            if session_ca_stale():
+                # Pre-revocation/rotation session: its loaded trust store
+                # predates the current authorization, so even a visible
+                # login window is closed and relaunched under the new one.
+                _close_for_restart()
+            elif not _load_state().get("headless", False):
                 open_url(url)
                 return
-            _close_for_restart()
+            else:
+                _close_for_restart()
         _launch(url, headless=False)
 
 
@@ -1087,6 +1219,14 @@ def ensure_running(context: Optional[str] = None) -> None:
     """Prepare/reopen the shared browser; repair one lost Bridge connection."""
     from .clock import off_the_clock
     from .result import NEED_SETUP, UPSTREAM_BROKEN, ReachError
+    if is_running() and session_ca_stale():
+        # Never reuse a session launched before a CA revocation/rotation:
+        # it still trusts what it loaded at startup. Close it (verified)
+        # and fall through to a fresh launch under the current
+        # authorization; failure to close is an explicit error, not reuse.
+        with start_lock():
+            if is_running() and session_ca_stale():
+                _close_for_restart()
     if is_running():
         _require_owned()  # a visible login window is used as-is, never closed for a query
         own = dedicated_context()
@@ -1101,10 +1241,12 @@ def ensure_running(context: Optional[str] = None) -> None:
     touch()
     def ready():
         return is_running() and context in connected_contexts()
-    if ready():
+    if ready() and not session_ca_stale():
         return
     with off_the_clock():
         with start_lock():
+            if is_running() and session_ca_stale():
+                _close_for_restart()  # became stale while waiting for the lock
             if can_load_extension() and is_running() and not watcher_running():
                 stop()  # only a verified Reach-owned orphan may be replaced
             if not is_running():
@@ -1372,7 +1514,8 @@ def setup(*, retry_cloak: bool = False, headless: bool = True) -> dict:
         with start_lock():
             state = _load_state()
             visible = is_running() and state.get("headless") is False
-            if (is_running() and watcher_running() and state.get("running_backend") == state.get("backend")
+            if (is_running() and watcher_running() and not session_ca_stale()
+                    and state.get("running_backend") == state.get("backend")
                     and (state.get("headless") == headless or visible)):
                 if bind()["status"] == "ready":
                     return status()
