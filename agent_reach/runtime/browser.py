@@ -461,7 +461,10 @@ def remove_proxy_ca_trusted() -> bool:
 # Each launch records the authorized fingerprint and the CA config
 # generation it started under; `configure proxy-ca-sha256` bumps the
 # generation when the effective authorization changes and terminates the
-# running session before reporting the change as in effect.
+# running session before reporting the change as in effect. The bump
+# also records the fingerprint it belongs to, so a change whose config
+# committed but whose bump failed is detectable as pending and a retry
+# of the same fingerprint converges it instead of shortcutting.
 
 def ca_config_generation(state: Optional[dict] = None) -> int:
     """Monotonic counter bumped whenever the effective CA authorization changes."""
@@ -469,10 +472,45 @@ def ca_config_generation(state: Optional[dict] = None) -> int:
     return value if isinstance(value, int) and value >= 0 else 0
 
 
-def bump_ca_config_generation() -> int:
+# Sentinel distinguishing "caller did not name a fingerprint" from an
+# explicit revocation (fingerprint=None) in bump_ca_config_generation.
+_GENERATION_FINGERPRINT_UNSET = object()
+
+
+def bump_ca_config_generation(fingerprint=_GENERATION_FINGERPRINT_UNSET) -> int:
+    """Advance the CA config generation, recording what it was bumped for.
+
+    ``fingerprint`` is the effective authorization the new generation
+    belongs to (None for a revocation, stored as ""). Recording it in
+    the same state write as the counter lets a later configure tell
+    whether the generation already covers the saved config or a bump is
+    still pending after a committed-but-unbumped change (see
+    ca_generation_pending). Callers that do not name a fingerprint leave
+    the recorded one untouched.
+    """
     generation = ca_config_generation() + 1
-    update_state(ca_config_generation=generation)
+    changes = {"ca_config_generation": generation}
+    if fingerprint is not _GENERATION_FINGERPRINT_UNSET:
+        changes["ca_generation_fingerprint"] = fingerprint or ""
+    update_state(**changes)
     return generation
+
+
+def ca_generation_pending(fingerprint, state: Optional[dict] = None) -> bool:
+    """True when the generation does not yet cover ``fingerprint``.
+
+    This is the state left behind when a configure committed the new
+    config but advancing the generation then failed: the saved
+    fingerprint differs from the one the current generation was bumped
+    for. A missing record (state written by an older version) also
+    counts as pending, so the first same-fingerprint configure after an
+    upgrade converges the generation once instead of shortcutting past
+    an unproven state.
+    """
+    state = _load_state() if state is None else state
+    if "ca_generation_fingerprint" not in state:
+        return True
+    return (state.get("ca_generation_fingerprint") or None) != (fingerprint or None)
 
 
 def session_ca_stale() -> bool:
@@ -692,7 +730,15 @@ def _locked(path: Path, wait: float) -> Iterator[None]:
 
 
 def start_lock(wait: float = _LOCK_WAIT):
-    """Serializes launching (and idle-closing) the browser across processes."""
+    """Serializes launching (and idle-closing) the browser across processes.
+
+    Lock ordering (also documented in SECURITY.md and agent_reach.config):
+    ``start_lock`` is always taken before the config transaction lock,
+    never the reverse. ``configure proxy-ca-sha256`` holds this lock and
+    then takes the config transaction lock to persist; ordinary
+    ``configure`` keys and other ``Config`` writers take only the config
+    transaction lock and never this one, so the two cannot deadlock.
+    """
     return _locked(_start_lock_path(), wait)
 
 

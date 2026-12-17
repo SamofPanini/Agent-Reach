@@ -1011,7 +1011,12 @@ def test_configure_ca_rereads_authorization_after_lock(isolated_home, monkeypatc
         time.sleep(0.5)
         assert thread.is_alive()  # blocked on the lock, nothing decided yet
         assert Config(read_only=True).get("proxy_ca_sha256") == "a" * 64
-        Config().set("proxy_ca_sha256", "b" * 64)  # concurrent commit
+        # Simulate a completed concurrent configure: config committed and
+        # the generation advanced for the new fingerprint. (A bare config
+        # write without the generation record is the pending state and
+        # must converge instead of shortcutting; see the v6 tests.)
+        Config().set("proxy_ca_sha256", "b" * 64)
+        browser.bump_ca_config_generation("b" * 64)
     thread.join(timeout=10)
     # Re-read under the lock saw "b" already effective: genuine shortcut.
     assert results["effective_changed"] is False
@@ -1136,3 +1141,183 @@ def test_spawn_failure_error_names_undeletable_handoff(_home, monkeypatch, capsy
     leftovers = list(browser.browser_root().glob(".proxy-handoff-*"))
     assert len(leftovers) == 1
     real_unlink(leftovers[0])
+
+
+# ── Dot AR-01 v6: config transaction lock, committed semantics, pending
+# generation convergence ──
+
+def test_configure_ca_chmod_failure_after_replace_reports_committed(
+        isolated_home, monkeypatch):
+    # The atomic replace succeeds but post-replace permission tightening
+    # fails: the error must report the config as committed (never "NOT
+    # committed"), the revocation must be on disk, and the generation
+    # must still advance so the state converges in the same call.
+    import os
+    import sys
+
+    from agent_reach.config import Config
+    from agent_reach.runtime import manage
+    from agent_reach.runtime.result import ReachError
+
+    if sys.platform == "win32":
+        pytest.skip("post-replace chmod is POSIX-only")
+    monkeypatch.delenv("AGENT_REACH_PROXY_CA_SHA256", raising=False)
+    manage.configure("proxy-ca-sha256", "a" * 64)
+    generation_before = browser.ca_config_generation()
+    calls = []
+    _mock_session_cleanup(monkeypatch, calls)
+    monkeypatch.setattr(
+        os, "chmod",
+        lambda *a, **k: (_ for _ in ()).throw(PermissionError("chmod denied")))
+    with pytest.raises(ReachError) as caught:
+        manage.configure("proxy-ca-sha256", "none")
+    message = str(caught.value)
+    assert "config was committed" in message
+    assert "NOT committed" not in message
+    assert "permissions" in message
+    assert calls == ["terminate", "remove"]
+    assert Config(read_only=True).get("proxy_ca_sha256") is None
+    assert browser.ca_config_generation() == generation_before + 1
+    assert browser.ca_generation_pending(None) is False
+
+
+def test_configure_ca_generation_failure_retry_same_fingerprint_converges(
+        isolated_home, monkeypatch):
+    # Config committed but the generation bump fails; retrying the same
+    # fingerprint must detect the pending generation and converge it
+    # (full terminate/remove/bump path), not take the same-fingerprint
+    # shortcut and leave the generation stale forever.
+    from agent_reach.config import Config
+    from agent_reach.runtime import manage
+    from agent_reach.runtime.result import ReachError
+
+    monkeypatch.delenv("AGENT_REACH_PROXY_CA_SHA256", raising=False)
+    manage.configure("proxy-ca-sha256", "a" * 64)
+    generation_before = browser.ca_config_generation()
+    calls = []
+    _mock_session_cleanup(monkeypatch, calls)
+    real_bump = browser.bump_ca_config_generation
+    bump_attempts = []
+
+    def flaky_bump(fingerprint=None):
+        bump_attempts.append(fingerprint)
+        if len(bump_attempts) == 1:
+            raise OSError("state write failed")
+        return real_bump(fingerprint)
+
+    monkeypatch.setattr(browser, "bump_ca_config_generation", flaky_bump)
+    with pytest.raises(ReachError, match="config was committed"):
+        manage.configure("proxy-ca-sha256", "b" * 64)
+    assert Config(read_only=True).get("proxy_ca_sha256") == "b" * 64
+    assert browser.ca_config_generation() == generation_before
+    assert browser.ca_generation_pending("b" * 64) is True
+    assert calls == ["terminate", "remove"]
+
+    result = manage.configure("proxy-ca-sha256", "b" * 64)  # retry
+    assert result["config_committed"] is True
+    assert result["generation_converged"] is True
+    assert result["effective_changed"] is False  # value already effective
+    assert result["session_terminated"] is True
+    assert calls == ["terminate", "remove", "terminate", "remove"]
+    assert browser.ca_config_generation() == generation_before + 1
+    assert browser.ca_generation_pending("b" * 64) is False
+    assert Config(read_only=True).get("proxy_ca_sha256") == "b" * 64
+
+    # Once converged, the same fingerprint is a genuine shortcut again:
+    # no termination, no further generation advance.
+    monkeypatch.setattr(
+        browser, "terminate_running_session",
+        lambda: (_ for _ in ()).throw(AssertionError("terminated")))
+    result = manage.configure("proxy-ca-sha256", "b" * 64)
+    assert result["effective_changed"] is False
+    assert "generation_converged" not in result
+    assert browser.ca_config_generation() == generation_before + 1
+
+
+def test_configure_ordinary_key_concurrent_with_ca_revoke_no_lost_update(
+        isolated_home, monkeypatch):
+    # An ordinary configure (config transaction lock only) commits while
+    # a CA revocation (start_lock -> config transaction lock) is still
+    # terminating the session; the revocation's persist must merge its
+    # key deletion into the fresh file, keeping the ordinary key, and
+    # the ordinary write must not resurrect the revoked fingerprint.
+    import threading
+    import time
+
+    from agent_reach.config import Config
+    from agent_reach.runtime import manage
+
+    monkeypatch.delenv("AGENT_REACH_PROXY_CA_SHA256", raising=False)
+    manage.configure("proxy-ca-sha256", "a" * 64)
+    generation_before = browser.ca_config_generation()
+    calls = []
+
+    def slow_terminate():
+        calls.append("terminate")
+        time.sleep(0.4)
+        return True
+
+    monkeypatch.setattr(browser, "terminate_running_session", slow_terminate)
+    monkeypatch.setattr(browser, "remove_proxy_ca_trusted",
+                        lambda: calls.append("remove") or True)
+    monkeypatch.setattr(browser, "is_running", lambda: False)
+    monkeypatch.setattr(browser, "watcher_running", lambda: False)
+    results, errors = {}, {}
+
+    def run(name, key, value):
+        try:
+            results[name] = manage.configure(key, value)
+        except Exception as exc:  # surfaced by assertions below
+            errors[name] = exc
+
+    revoke = threading.Thread(
+        target=run, args=("revoke", "proxy-ca-sha256", "none"))
+    ordinary = threading.Thread(
+        target=run, args=("ordinary", "groq-key", "gsk_test"))
+    revoke.start()
+    time.sleep(0.1)  # revocation holds start_lock, mid-termination
+    ordinary.start()
+    revoke.join(timeout=10)
+    ordinary.join(timeout=10)
+    assert not errors
+    assert results["revoke"]["revoked_effective"] is True
+    assert results["ordinary"]["saved"] is True
+    reloaded = Config(read_only=True)
+    assert reloaded.get("proxy_ca_sha256") is None  # revocation kept
+    assert reloaded.get("groq_api_key") == "gsk_test"  # ordinary kept
+    assert browser.ca_config_generation() == generation_before + 1
+
+
+def test_ordinary_configure_does_not_take_start_lock(isolated_home, monkeypatch):
+    # Lock ordering start_lock -> config transaction lock, never the
+    # reverse: while start_lock is held (a CA configure / launch in
+    # progress), an ordinary configure still completes because it takes
+    # only the config transaction lock; a CA configure waits.
+    import threading
+    import time
+
+    from agent_reach.config import Config
+    from agent_reach.runtime import manage
+
+    monkeypatch.delenv("AGENT_REACH_PROXY_CA_SHA256", raising=False)
+    calls = []
+    _mock_session_cleanup(monkeypatch, calls)
+    results = {}
+    with browser.start_lock():
+        ordinary = threading.Thread(
+            target=lambda: results.update(
+                ordinary=manage.configure("groq-key", "gsk_test")))
+        ordinary.start()
+        ordinary.join(timeout=10)
+        assert not ordinary.is_alive()  # completed under held start_lock
+        assert Config(read_only=True).get("groq_api_key") == "gsk_test"
+        ca = threading.Thread(
+            target=lambda: results.update(
+                ca=manage.configure("proxy-ca-sha256", "a" * 64)))
+        ca.start()
+        time.sleep(0.5)
+        assert ca.is_alive()  # CA configure waits for start_lock
+    ca.join(timeout=10)
+    assert results["ca"]["config_committed"] is True
+    assert Config(read_only=True).get("proxy_ca_sha256") == "a" * 64
+    assert Config(read_only=True).get("groq_api_key") == "gsk_test"

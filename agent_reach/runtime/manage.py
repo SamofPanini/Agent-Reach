@@ -1078,7 +1078,14 @@ def configure(key: str, value: str) -> dict:
         # a call can never judge "unchanged" (or "env still authorizes")
         # from a pre-lock snapshot while another call has in fact changed
         # the effective authorization, which would bypass the session
-        # termination / NSS cleanup below.
+        # termination / NSS cleanup below. Persisting itself is a config
+        # transaction (agent_reach.config): under the config transaction
+        # lock the file is re-read and only this key is merged in, so a
+        # concurrent ordinary configure of a different key — which takes
+        # only the transaction lock, never start_lock — can neither
+        # overwrite this CA change nor be overwritten by it. Lock
+        # ordering is fixed: start_lock -> config transaction lock, never
+        # the reverse (see SECURITY.md).
         #
         # A running watcher/browser loaded its trust store at startup, so
         # removing the CA from the NSS database alone does not revoke it
@@ -1089,14 +1096,23 @@ def configure(key: str, value: str) -> dict:
         # config is then persisted and only after that succeeds is the CA
         # config generation bumped, so no later ensure_running can reuse a
         # pre-change instance. Failure semantics are explicit, never
-        # "no side effects": if persisting fails, the old session is
-        # already stopped and the managed CA already removed, but the
-        # saved config and the generation are unchanged; if the
-        # generation bump fails after persisting, the config is committed
-        # and the session/NSS cleanup already happened, but the
-        # generation did not advance. Either way the error says which,
-        # and "cleared"/"revoked" is never reported for trust that may
-        # still be live.
+        # "no side effects", and distinguish the persistence phases via
+        # the committed flag on the config write error: if persisting
+        # fails before the atomic replace, the old session is already
+        # stopped and the managed CA already removed, but the saved
+        # config and the generation are unchanged; if it fails after the
+        # replace (permission tightening), the config is committed, the
+        # generation is still advanced so state converges, and the error
+        # says the config was committed but its permissions could not be
+        # tightened; if the generation bump fails after persisting, the
+        # config is committed and the session/NSS cleanup already
+        # happened, but the generation did not advance — the generation
+        # records the fingerprint it was bumped for, so re-running the
+        # same fingerprint detects the pending bump and converges it
+        # (terminate/remove/bump) instead of taking the same-fingerprint
+        # shortcut. Either way the error says which, and
+        # "cleared"/"revoked" is never reported for trust that may still
+        # be live.
         from . import browser
 
         try:
@@ -1153,8 +1169,18 @@ def configure(key: str, value: str) -> dict:
             # a revocation request): this change is the effective one.
             # The same-fingerprint shortcut is judged on the locked
             # snapshot above, so it cannot skip a termination/cleanup
-            # that a concurrent change made necessary.
-            if parsed is not None and parsed == effective_before:
+            # that a concurrent change made necessary. It is also refused
+            # when the CA config generation does not yet cover this
+            # fingerprint — the pending state left by a change whose
+            # config committed but whose generation bump failed (or by an
+            # older version with no record): the retry then runs the full
+            # terminate/remove/persist/bump path below and converges the
+            # generation instead of reporting an unchanged shortcut.
+            generation_pending = (
+                parsed is not None and parsed == effective_before
+                and browser.ca_generation_pending(parsed))
+            if (parsed is not None and parsed == effective_before
+                    and not generation_pending):
                 Config().set(CONFIG_KEYS[key], parsed)
                 result.update(effective_source="config",
                               effective_changed=False,
@@ -1163,32 +1189,52 @@ def configure(key: str, value: str) -> dict:
             terminated = browser.terminate_running_session()
             removed = browser.remove_proxy_ca_trusted()
             # Persist first; advance the generation only once the new
-            # config is committed (see failure semantics above).
+            # config is committed (see failure semantics above). A
+            # post-replace failure (permission tightening) still counts
+            # as committed: fall through to the generation bump so the
+            # state converges, then report the permission failure.
+            permission_error = None
             try:
                 if parsed is None:
                     Config().delete(CONFIG_KEYS[key])
                 else:
                     Config().set(CONFIG_KEYS[key], parsed)
             except Exception as exc:
-                raise ReachError(
-                    UPSTREAM_BROKEN,
-                    "proxy CA config was NOT committed "
-                    f"({exc.__class__.__name__}: {exc}); the previous "
-                    "browser session was already stopped and the managed "
-                    "CA already removed and verified absent, but the "
-                    "saved config and the CA config generation are "
-                    "unchanged — re-run configure to retry") from None
+                if not getattr(exc, "committed", False):
+                    raise ReachError(
+                        UPSTREAM_BROKEN,
+                        "proxy CA config was NOT committed "
+                        f"({exc.__class__.__name__}: {exc}); the previous "
+                        "browser session was already stopped and the managed "
+                        "CA already removed and verified absent, but the "
+                        "saved config and the CA config generation are "
+                        "unchanged — re-run configure to retry") from None
+                permission_error = exc
             try:
-                generation = browser.bump_ca_config_generation()
+                generation = browser.bump_ca_config_generation(parsed)
             except Exception as exc:
+                permission_note = (
+                    "; tightening the config file permissions also failed "
+                    f"({permission_error.__class__.__name__}: "
+                    f"{permission_error})" if permission_error else "")
                 raise ReachError(
                     UPSTREAM_BROKEN,
                     "proxy CA config was committed and the previous "
                     "browser session was stopped and the managed CA "
                     "removed, but the CA config generation could not be "
-                    f"advanced ({exc.__class__.__name__}: {exc}); "
-                    "re-run configure so no pre-change session can be "
-                    "reused") from None
+                    f"advanced ({exc.__class__.__name__}: {exc})"
+                    f"{permission_note}; re-run configure so no "
+                    "pre-change session can be reused") from None
+            if permission_error is not None:
+                raise ReachError(
+                    UPSTREAM_BROKEN,
+                    "proxy CA config was committed, the previous browser "
+                    "session was stopped, the managed CA removed and the "
+                    "CA config generation advanced, but tightening the "
+                    "config file permissions failed "
+                    f"({permission_error.__class__.__name__}: "
+                    f"{permission_error}); check the config file "
+                    "permissions (owner-only) and re-run configure") from None
             if parsed is None:
                 result.update(cleared=True, revoked_effective=True)
             else:
@@ -1196,17 +1242,24 @@ def configure(key: str, value: str) -> dict:
             result.update(
                 effective_source="env" if env_present else
                 ("config" if parsed is not None else None),
-                effective_changed=True,
+                # A pending-generation convergence re-runs the full path
+                # for an already-effective fingerprint: the authorization
+                # value did not change, but the generation/session state
+                # was brought back in line, which generation_converged
+                # names explicitly.
+                effective_changed=not generation_pending,
                 config_committed=True,
                 ca_config_generation=generation,
                 session_terminated=terminated,
                 no_running_session=not browser.is_running()
                 and not browser.watcher_running(),
                 ca_removed=removed, ca_verified_absent=True)
+            if generation_pending:
+                result["generation_converged"] = True
             if parsed is not None:
                 result["note"] = (
                     "previous session terminated and its managed CA "
-                    "removed; the new fingerprint is imported and verified "
+                    "removed; the fingerprint is imported and verified "
                     "at the next browser launch")
         return result
     elif key == "proxy-allow-plaintext-local":
@@ -1242,5 +1295,10 @@ def configure(key: str, value: str) -> dict:
         return result
     else:
         parsed = value
+    # Ordinary keys take only the config transaction lock (inside
+    # Config.set: re-read, merge this key, atomic replace) and never
+    # start_lock, so they cannot deadlock against configure
+    # proxy-ca-sha256 (start_lock -> config transaction lock) and cannot
+    # overwrite a concurrent CA revocation/rotation of a different key.
     Config().set(CONFIG_KEYS[key], parsed)
     return {"key": key, "saved": True}

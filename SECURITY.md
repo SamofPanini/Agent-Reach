@@ -108,13 +108,22 @@ in our release notes unless anonymity is requested.
   under the same launch lock, re-reading the effective authorization only
   after the lock is held, so concurrent configure calls cannot judge
   "unchanged" from a stale snapshot and skip termination/cleanup. The
-  generation advances only after the new config is persisted; if
-  persisting fails, the error states the config was not committed while
-  the old session was already stopped and the managed CA already removed
-  (saved config and generation unchanged), and if advancing the
-  generation then fails, the error states the config was committed but
-  the generation did not advance — neither failure is reported as
-  side-effect-free or as a completed revocation. The next launch imports/verifies the newly authorized
+  generation advances only after the new config is persisted, and the
+  bump records the fingerprint the new generation belongs to; if
+  persisting fails before the atomic replace, the error states the
+  config was not committed while the old session was already stopped
+  and the managed CA already removed (saved config and generation
+  unchanged), if it fails after the replace (permission tightening),
+  the error states the config was committed and the generation is still
+  advanced so the state converges, and if advancing the generation then
+  fails, the error states the config was committed but the generation
+  did not advance — neither failure is reported as side-effect-free or
+  as a completed revocation. That last state is detectable (the saved
+  fingerprint differs from the one the generation was bumped for), so
+  re-running `configure proxy-ca-sha256` with the same fingerprint does
+  not take the same-fingerprint shortcut: it re-runs termination, NSS
+  cleanup, persistence and the generation bump until the generation
+  covers the saved config. The next launch imports/verifies the newly authorized
   fingerprint, deletes every other Reach-managed CA, and lists the
   database again to prove only the currently authorized managed CA
   remains; with no fingerprint authorized, launch first removes and
@@ -132,6 +141,31 @@ in our release notes unless anonymity is requested.
   auto-clear it — `configure proxy-ca-sha256` surfaces a manual-migration
   hint when such a database exists, and those certificates must be
   inspected/removed manually if unwanted.
+- **Config writes are serialized read-merge-write transactions.**
+  `config.yaml` holds credentials and the CA opt-in, so every writer —
+  ordinary `configure` keys, `configure proxy-ca-sha256`, and direct
+  `Config` saves — takes the same cross-process transaction lock
+  (`config.yaml.lock` beside the config file, owner-only, symlinks
+  rejected), re-reads the file from disk inside the lock, merges only
+  its own key change into that fresh snapshot, and atomically replaces
+  the file before releasing the lock. Atomic replacement alone would
+  not stop two writers holding stale snapshots from overwriting each
+  other's unrelated keys — for example an ordinary `configure`
+  resurrecting a just-revoked CA fingerprint; with the transaction
+  lock, concurrent writes of different keys both survive. Lock
+  ordering is fixed to prevent deadlock: the browser launch lock
+  (`start_lock`) is always taken before the config transaction lock,
+  never the reverse. `configure proxy-ca-sha256` holds `start_lock`
+  and then takes the transaction lock to persist; ordinary `configure`
+  keys and other `Config` writers take only the transaction lock. The
+  transaction lock is a leaf lock (no other lock is acquired while it
+  is held) and is released by closing its descriptor, so a crashed
+  holder leaves no stale lock. Write failures distinguish the phase:
+  a failure before the atomic replace is reported as not committed
+  (previous file untouched), while a failure of the post-replace
+  permission tightening is reported as committed — the new values are
+  already in effect on disk — via a `committed` flag on the error, not
+  by guessing from the message.
 - **Browser CA trust and upstream proxy TLS are separate.** The
   fingerprint opt-in above selects one CA for the browser's NSS database
   (trust for sites reached through a TLS-terminating proxy). It does not

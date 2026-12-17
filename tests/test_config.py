@@ -221,3 +221,223 @@ class TestConfig:
 
         assert observed["dir"] == str(config_file.parent)
         assert config_file.read_text(encoding="utf-8") == "key: value\n"
+
+
+# ── Dot AR-01 v6: serialized config write transactions ──
+
+
+class TestConfigTransactions:
+    def test_stale_snapshot_set_does_not_overwrite_other_keys(self, tmp_path):
+        # Both writers load the same snapshot; the second write must merge
+        # its key into the fresh on-disk file instead of replacing the
+        # whole file with its stale snapshot. In particular an ordinary
+        # key write must not resurrect a just-revoked proxy CA setting.
+        config_file = tmp_path / "config.yaml"
+        Config(config_path=config_file).set("proxy_ca_sha256", "a" * 64)
+        revoker = Config(config_path=config_file)
+        ordinary = Config(config_path=config_file)  # stale after revocation
+        revoker.delete("proxy_ca_sha256")
+        ordinary.set("groq_api_key", "gsk_test")
+
+        reloaded = Config(config_path=config_file, read_only=True)
+        assert reloaded.get("proxy_ca_sha256") is None  # revocation kept
+        assert reloaded.get("groq_api_key") == "gsk_test"
+
+    def test_stale_snapshot_delete_does_not_overwrite_other_keys(self, tmp_path):
+        config_file = tmp_path / "config.yaml"
+        Config(config_path=config_file).set("proxy_ca_sha256", "a" * 64)
+        rotator = Config(config_path=config_file)
+        deleter = Config(config_path=config_file)
+        rotator.set("proxy_ca_sha256", "b" * 64)
+        deleter.delete("groq_api_key")  # unrelated key, stale snapshot
+
+        reloaded = Config(config_path=config_file, read_only=True)
+        assert reloaded.get("proxy_ca_sha256") == "b" * 64  # rotation kept
+
+    def test_save_merges_only_own_changes(self, tmp_path):
+        config_file = tmp_path / "config.yaml"
+        first = Config(config_path=config_file)
+        first.set("keep_key", "keep_value")
+        second = Config(config_path=config_file)
+        first.set("proxy_ca_sha256", "c" * 64)  # concurrent commit
+        second.data["browser_port"] = 9333
+        second.save()
+
+        reloaded = Config(config_path=config_file, read_only=True)
+        assert reloaded.get("proxy_ca_sha256") == "c" * 64
+        assert reloaded.get("browser_port") == 9333
+        assert reloaded.get("keep_key") == "keep_value"
+        # The saving object now reflects the merged on-disk state.
+        assert second.get("proxy_ca_sha256") == "c" * 64
+
+    def test_concurrent_threads_different_keys_no_lost_updates(self, tmp_path):
+        import threading
+
+        config_file = tmp_path / "config.yaml"
+        Config(config_path=config_file).set("proxy_ca_sha256", "d" * 64)
+        errors = []
+
+        def writer(key):
+            try:
+                for round_ in range(15):
+                    Config(config_path=config_file).set(key, round_)
+            except Exception as exc:  # surfaced by assertion below
+                errors.append(exc)
+
+        def revoker():
+            try:
+                Config(config_path=config_file).delete("proxy_ca_sha256")
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(f"key_{i}",))
+                   for i in range(4)]
+        threads.append(threading.Thread(target=revoker))
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert not errors
+        reloaded = Config(config_path=config_file, read_only=True)
+        for i in range(4):
+            assert reloaded.get(f"key_{i}") == 14
+        assert reloaded.get("proxy_ca_sha256") is None
+
+    def test_concurrent_processes_different_keys_no_lost_updates(self, tmp_path):
+        # Cross-process: the transaction lock is an OS file lock, so two
+        # interpreter processes writing different keys (one revoking the
+        # CA key, one writing an ordinary key) must not lose each
+        # other's updates.
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        import agent_reach
+
+        config_file = tmp_path / "config.yaml"
+        Config(config_path=config_file).set("proxy_ca_sha256", "e" * 64)
+        script = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from agent_reach.config import Config\n"
+            "path, mode = Path(sys.argv[1]), sys.argv[2]\n"
+            "for round_ in range(15):\n"
+            "    cfg = Config(config_path=path)\n"
+            "    if mode == 'revoke':\n"
+            "        cfg.delete('proxy_ca_sha256')\n"
+            "        cfg.set('revoke_round', round_)\n"
+            "    else:\n"
+            "        cfg.set('groq_api_key', f'gsk_{round_}')\n"
+        )
+        env = dict(os.environ)
+        package_root = str(Path(agent_reach.__file__).resolve().parent.parent)
+        env["PYTHONPATH"] = package_root + os.pathsep + env.get("PYTHONPATH", "")
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        processes = [
+            subprocess.Popen(
+                [sys.executable, "-c", script, str(config_file), mode],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True)
+            for mode in ("revoke", "ordinary")
+        ]
+        for process in processes:
+            _, stderr = process.communicate(timeout=60)
+            assert process.returncode == 0, stderr
+        reloaded = Config(config_path=config_file, read_only=True)
+        assert reloaded.get("proxy_ca_sha256") is None  # revocation kept
+        assert reloaded.get("revoke_round") == 14
+        assert reloaded.get("groq_api_key") == "gsk_14"
+
+    def test_transaction_lock_blocks_and_times_out_explicitly(
+            self, tmp_path, monkeypatch):
+        import threading
+
+        import agent_reach.config as config_module
+        from agent_reach.config import ConfigWriteError
+
+        config_file = tmp_path / "config.yaml"
+        Config(config_path=config_file).set("key", "before")
+        monkeypatch.setattr(config_module, "_LOCK_WAIT_SECONDS", 0.3)
+        held = threading.Event()
+        release = threading.Event()
+
+        def hold_lock():
+            with config_module._config_transaction_lock(config_file):
+                held.set()
+                release.wait(timeout=10)
+
+        holder = threading.Thread(target=hold_lock)
+        holder.start()
+        try:
+            assert held.wait(timeout=10)
+            with pytest.raises(ConfigWriteError) as caught:
+                Config(config_path=config_file).set("key", "during")
+            assert caught.value.committed is False
+            assert Config(config_path=config_file,
+                          read_only=True).get("key") == "before"
+        finally:
+            release.set()
+            holder.join(timeout=10)
+        Config(config_path=config_file).set("key", "after")
+        assert Config(config_path=config_file,
+                      read_only=True).get("key") == "after"
+
+    def test_lock_file_symlink_is_rejected(self, tmp_path):
+        config_file = tmp_path / "config.yaml"
+        victim = tmp_path / "victim"
+        victim.write_text("victim-data", encoding="utf-8")
+        try:
+            (tmp_path / "config.yaml.lock").symlink_to(victim)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks not supported on this platform")
+
+        with pytest.raises(ConfigSecurityError):
+            Config(config_path=config_file).set("key", "value")
+        assert victim.read_text(encoding="utf-8") == "victim-data"
+        assert not config_file.exists()
+
+    def test_post_replace_chmod_failure_reports_committed(
+            self, tmp_path, monkeypatch):
+        import os
+        import sys
+
+        from agent_reach.config import ConfigWriteError
+
+        if sys.platform == "win32":
+            pytest.skip("post-replace chmod is POSIX-only")
+        config_file = tmp_path / "config.yaml"
+        config = Config(config_path=config_file)
+        config.set("key", "before")
+
+        def fail_chmod(*args, **kwargs):
+            raise PermissionError("chmod denied")
+
+        monkeypatch.setattr(os, "chmod", fail_chmod)
+        with pytest.raises(ConfigWriteError) as caught:
+            config.set("key", "after")
+        # The replace already happened: the error must say committed, the
+        # new value is on disk, and the in-memory view matches disk.
+        assert caught.value.committed is True
+        assert Config(config_path=config_file,
+                      read_only=True).get("key") == "after"
+        assert config.get("key") == "after"
+
+    def test_pre_replace_failure_reports_not_committed(
+            self, tmp_path, monkeypatch):
+        from agent_reach.config import ConfigWriteError
+
+        config_file = tmp_path / "config.yaml"
+        config = Config(config_path=config_file)
+        config.set("key", "before")
+
+        def fail_dump(*args, **kwargs):
+            raise RuntimeError("simulated write failure")
+
+        monkeypatch.setattr("agent_reach.config.yaml.safe_dump", fail_dump)
+        with pytest.raises(ConfigWriteError) as caught:
+            config.set("key", "after")
+        assert caught.value.committed is False
+        assert Config(config_path=config_file,
+                      read_only=True).get("key") == "before"
+        assert config.get("key") == "before"
