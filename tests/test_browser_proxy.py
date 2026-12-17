@@ -922,3 +922,217 @@ def test_stale_handoff_recycled_and_undeletable_blocks_launch(_home, monkeypatch
     assert "could not delete proxy credential handoff" in err
     assert "secret" not in err
     stale.unlink()
+
+
+# ── Dot AR-01 v5: serialized CA configure, persistence failure semantics ──
+
+def _mock_session_cleanup(monkeypatch, calls):
+    monkeypatch.setattr(browser, "terminate_running_session",
+                        lambda: calls.append("terminate") or True)
+    monkeypatch.setattr(browser, "remove_proxy_ca_trusted",
+                        lambda: calls.append("remove") or True)
+    monkeypatch.setattr(browser, "is_running", lambda: False)
+    monkeypatch.setattr(browser, "watcher_running", lambda: False)
+
+
+def test_configure_ca_concurrent_calls_serialized_no_shortcut_bypass(
+        isolated_home, monkeypatch):
+    # Thread 1 revokes (slow termination); thread 2 re-sets the fingerprint
+    # that was effective before thread 1 started. Serialized under
+    # start_lock, thread 2 must re-read after thread 1 commits, see no
+    # effective fingerprint, and take the full effective-change path —
+    # never the same-fingerprint shortcut judged on the stale snapshot,
+    # which would have skipped termination/cleanup and lost the update.
+    import threading
+    import time
+
+    from agent_reach.config import Config
+    from agent_reach.runtime import manage
+
+    monkeypatch.delenv("AGENT_REACH_PROXY_CA_SHA256", raising=False)
+    manage.configure("proxy-ca-sha256", "a" * 64)
+    generation_before = browser.ca_config_generation()
+    calls = []
+
+    def slow_terminate():
+        calls.append("terminate")
+        time.sleep(0.4)
+        return True
+
+    monkeypatch.setattr(browser, "terminate_running_session", slow_terminate)
+    monkeypatch.setattr(browser, "remove_proxy_ca_trusted",
+                        lambda: calls.append("remove") or True)
+    monkeypatch.setattr(browser, "is_running", lambda: False)
+    monkeypatch.setattr(browser, "watcher_running", lambda: False)
+    results, errors = {}, {}
+
+    def run(name, value):
+        try:
+            results[name] = manage.configure("proxy-ca-sha256", value)
+        except Exception as exc:  # surfaced by assertions below
+            errors[name] = exc
+
+    first = threading.Thread(target=run, args=("revoke", "none"))
+    second = threading.Thread(target=run, args=("reset", "a" * 64))
+    first.start()
+    time.sleep(0.1)  # first call holds the lock, mid-termination
+    second.start()
+    first.join(timeout=10)
+    second.join(timeout=10)
+    assert not errors
+    assert results["revoke"]["revoked_effective"] is True
+    assert results["reset"]["effective_changed"] is True  # not the shortcut
+    assert results["reset"]["session_terminated"] is True
+    assert calls == ["terminate", "remove", "terminate", "remove"]
+    assert Config(read_only=True).get("proxy_ca_sha256") == "a" * 64
+    assert browser.ca_config_generation() == generation_before + 2
+
+
+def test_configure_ca_rereads_authorization_after_lock(isolated_home, monkeypatch):
+    # While another holder owns start_lock, configure must not decide from
+    # a pre-lock snapshot: the config changes under it, and the shortcut
+    # judgement must use the post-lock re-read.
+    import threading
+    import time
+
+    from agent_reach.config import Config
+    from agent_reach.runtime import manage
+
+    monkeypatch.delenv("AGENT_REACH_PROXY_CA_SHA256", raising=False)
+    manage.configure("proxy-ca-sha256", "a" * 64)
+    calls = []
+    _mock_session_cleanup(monkeypatch, calls)
+    results = {}
+    with browser.start_lock():
+        thread = threading.Thread(
+            target=lambda: results.update(
+                manage.configure("proxy-ca-sha256", "b" * 64)))
+        thread.start()
+        time.sleep(0.5)
+        assert thread.is_alive()  # blocked on the lock, nothing decided yet
+        assert Config(read_only=True).get("proxy_ca_sha256") == "a" * 64
+        Config().set("proxy_ca_sha256", "b" * 64)  # concurrent commit
+    thread.join(timeout=10)
+    # Re-read under the lock saw "b" already effective: genuine shortcut.
+    assert results["effective_changed"] is False
+    assert calls == []
+
+
+def test_configure_ca_env_only_path_also_serialized(isolated_home, monkeypatch):
+    # The env config-only branch takes the same lock: it must not write
+    # the config while another configure/launch holds start_lock.
+    import threading
+    import time
+
+    from agent_reach.config import Config
+    from agent_reach.runtime import manage
+
+    monkeypatch.setenv("AGENT_REACH_PROXY_CA_SHA256", "c" * 64)
+    Config().set("proxy_ca_sha256", "a" * 64)
+    calls = []
+    _mock_session_cleanup(monkeypatch, calls)
+    results = {}
+    with browser.start_lock():
+        thread = threading.Thread(
+            target=lambda: results.update(
+                manage.configure("proxy-ca-sha256", "none")))
+        thread.start()
+        time.sleep(0.5)
+        assert thread.is_alive()
+        assert Config(read_only=True).get("proxy_ca_sha256") == "a" * 64
+    thread.join(timeout=10)
+    assert results["env_override"] is True
+    assert results["revoked_effective"] is False
+    assert Config(read_only=True).get("proxy_ca_sha256") is None
+    assert calls == []  # env authorization untouched, as reported
+
+
+def test_configure_ca_persistence_failure_semantics(isolated_home, monkeypatch):
+    # Persisting fails after termination/NSS cleanup: the error must say
+    # the config was not committed but the session was already stopped,
+    # and the generation must not have advanced (persist-before-bump).
+    from agent_reach.config import Config
+    from agent_reach.runtime import manage
+    from agent_reach.runtime.result import ReachError
+
+    monkeypatch.delenv("AGENT_REACH_PROXY_CA_SHA256", raising=False)
+    manage.configure("proxy-ca-sha256", "a" * 64)
+    generation_before = browser.ca_config_generation()
+    calls = []
+    _mock_session_cleanup(monkeypatch, calls)
+    monkeypatch.setattr(
+        Config, "delete",
+        lambda self, key: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(ReachError, match="NOT committed") as caught:
+        manage.configure("proxy-ca-sha256", "none")
+    message = str(caught.value)
+    assert "already stopped" in message
+    assert "generation are unchanged" in message
+    assert calls == ["terminate", "remove"]  # side effects happened, named
+    assert Config(read_only=True).get("proxy_ca_sha256") == "a" * 64
+    assert browser.ca_config_generation() == generation_before
+
+
+def test_configure_ca_generation_bump_failure_semantics(isolated_home, monkeypatch):
+    # Bump fails after persisting: config committed, cleanup done, but
+    # the generation did not advance — the error must say exactly that.
+    from agent_reach.config import Config
+    from agent_reach.runtime import manage
+    from agent_reach.runtime.result import ReachError
+
+    monkeypatch.delenv("AGENT_REACH_PROXY_CA_SHA256", raising=False)
+    manage.configure("proxy-ca-sha256", "a" * 64)
+    generation_before = browser.ca_config_generation()
+    calls = []
+    _mock_session_cleanup(monkeypatch, calls)
+    monkeypatch.setattr(
+        browser, "bump_ca_config_generation",
+        lambda: (_ for _ in ()).throw(OSError("state write failed")))
+    with pytest.raises(ReachError, match="config was committed") as caught:
+        manage.configure("proxy-ca-sha256", "none")
+    assert "generation could not be advanced" in str(caught.value)
+    assert calls == ["terminate", "remove"]
+    assert Config(read_only=True).get("proxy_ca_sha256") is None
+    assert browser.ca_config_generation() == generation_before
+
+
+def test_spawn_failure_error_names_undeletable_handoff(_home, monkeypatch, capsys):
+    # Parent spawn failure + handoff deletion failure: the exception text
+    # itself (not only stderr) must carry the manual-cleanup hint, and
+    # neither may contain the credential value.
+    from pathlib import Path
+
+    from agent_reach.runtime.result import ReachError
+
+    browser.browser_root().mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(browser, "is_running", lambda: False)
+    monkeypatch.setattr(browser, "ensure_chrome", lambda: "/chrome")
+    monkeypatch.setattr(browser, "ensure_proxy_ca_trusted", lambda: False)
+    monkeypatch.setattr(browser, "_prepare_shared_profile", lambda: None)
+    monkeypatch.setattr(browser, "can_load_extension", lambda: True)
+    monkeypatch.setattr(browser, "extension_version", lambda: "1")
+    monkeypatch.setattr(browser, "browser_proxy",
+                        lambda: "http://user:secret@127.0.0.1:7890")
+    monkeypatch.setattr(browser, "_watcher_env", lambda: {})
+    monkeypatch.setattr(
+        browser.subprocess, "Popen",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("spawn denied")))
+    real_unlink = Path.unlink
+
+    def guarded_unlink(self, missing_ok=False):
+        if ".proxy-handoff-" in self.name:
+            raise PermissionError("denied")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", guarded_unlink)
+    with pytest.raises(ReachError, match="could not start") as caught:
+        browser._launch("about:blank")
+    message = str(caught.value)
+    assert "must be removed manually" in message
+    assert "secret" not in message
+    err = capsys.readouterr().err
+    assert "could not delete proxy credential handoff" in err
+    assert "secret" not in err
+    leftovers = list(browser.browser_root().glob(".proxy-handoff-*"))
+    assert len(leftovers) == 1
+    real_unlink(leftovers[0])

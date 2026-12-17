@@ -103,7 +103,18 @@ in our release notes unless anonymity is requested.
   start never reuse a session launched under a previous fingerprint or
   generation (including a pre-upgrade session with no record), they
   close and relaunch it, and failure to close is an explicit error, not
-  reuse. The next launch imports/verifies the newly authorized
+  reuse. Every `configure proxy-ca-sha256` path — env config-only change,
+  same-fingerprint shortcut, revocation/rotation — decides and persists
+  under the same launch lock, re-reading the effective authorization only
+  after the lock is held, so concurrent configure calls cannot judge
+  "unchanged" from a stale snapshot and skip termination/cleanup. The
+  generation advances only after the new config is persisted; if
+  persisting fails, the error states the config was not committed while
+  the old session was already stopped and the managed CA already removed
+  (saved config and generation unchanged), and if advancing the
+  generation then fails, the error states the config was committed but
+  the generation did not advance — neither failure is reported as
+  side-effect-free or as a completed revocation. The next launch imports/verifies the newly authorized
   fingerprint, deletes every other Reach-managed CA, and lists the
   database again to prove only the currently authorized managed CA
   remains; with no fingerprint authorized, launch first removes and

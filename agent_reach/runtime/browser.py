@@ -1111,6 +1111,8 @@ def _launch(url: str, *, headless: bool = True) -> None:
     if _handoff is not None:
         _launch_env["REACH_BROWSER_PROXY_FILE"] = str(_handoff)
     proc = None
+    spawn_error = None
+    handoff_left = False
     try:
         with os.fdopen(log_fd, "wb") as log:
             proc = subprocess.Popen(
@@ -1123,9 +1125,9 @@ def _launch(url: str, *, headless: bool = True) -> None:
     except OSError as exc:
         # Configured proxy + failed spawn is a startup failure, never a
         # silent direct launch; the credential handoff file is removed by
-        # the finally below either way.
-        raise ReachError(UPSTREAM_BROKEN,
-                         f"the Agent Reach browser watcher could not start: {exc.strerror or exc}") from None
+        # the finally below either way, and the error raised after it
+        # names any leftover for manual removal.
+        spawn_error = exc
     finally:
         # Spawn failure, or a watcher that already exited before taking
         # over, must not leave the credential handoff on disk. A live
@@ -1134,7 +1136,15 @@ def _launch(url: str, *, headless: bool = True) -> None:
         # A deletion failure warns (no credential value) and the leftover
         # is recycled by _cleanup_stale_handoffs at the next launch.
         if _handoff is not None and (proc is None or proc.poll() is not None):
-            _remove_handoff(_handoff)
+            handoff_left = not _remove_handoff(_handoff)
+    if spawn_error is not None:
+        raise ReachError(
+            UPSTREAM_BROKEN,
+            "the Agent Reach browser watcher could not start: "
+            f"{spawn_error.strerror or spawn_error}"
+            + ("; the proxy credential handoff file could not be deleted "
+               "and must be removed manually (see warning)"
+               if handoff_left else "")) from None
     if not wait_for(lambda: is_running() or proc.poll() is not None, START_WAIT, interval=0.2) or not is_running():
         handoff_left = _handoff is not None and not _remove_handoff(_handoff)
         tail = ""
