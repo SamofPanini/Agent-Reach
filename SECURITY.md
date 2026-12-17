@@ -83,34 +83,76 @@ in our release notes unless anonymity is requested.
 - **No CA is imported by default.** If your egress proxy terminates TLS
   with a private CA, authorize exactly one certificate by SHA-256
   fingerprint: `agent-reach configure proxy-ca-sha256 <fingerprint>`
-  (or `AGENT_REACH_PROXY_CA_SHA256`). Only the matching certificate from
-  `SSL_CERT_FILE` is imported, into the dedicated browser's own HOME
-  (`~/.agent-reach/browser/home/.pki/nssdb`), never the user's general
-  `~/.pki/nssdb`; the import is verified by reading the fingerprint
-  back, and any failure aborts the browser launch with an explicit
-  error. Certificate errors are never ignored instead. Clear the
-  opt-in and remove the imported certificate with
-  `agent-reach configure proxy-ca-sha256 none`, or delete
-  `~/.agent-reach/browser/home` entirely.
+  (or `AGENT_REACH_PROXY_CA_SHA256`). The environment variable takes
+  precedence over the saved config — including `AGENT_REACH_PROXY_CA_SHA256=none`,
+  which disables the opt-in — and `configure` results name the effective
+  source and warn when an env authorization survives clearing the config.
+  Only the matching certificate from `SSL_CERT_FILE` is imported, into the
+  dedicated browser's own HOME (`~/.agent-reach/browser/home/.pki/nssdb`),
+  never the user's general `~/.pki/nssdb`; the import is verified by
+  reading the fingerprint back, and any failure aborts the browser launch
+  with an explicit error. Certificate errors are never ignored instead.
+- **CA rotation and revocation are closed-loop.** When a new fingerprint
+  is authorized, the next launch imports/verifies it, deletes every other
+  Reach-managed CA from the dedicated database, and lists the database
+  again to prove only the currently authorized managed CA remains; if an
+  old CA cannot be removed, launch is refused rather than continuing with
+  stale trust. `agent-reach configure proxy-ca-sha256 none` removes the
+  managed certificates and verifies none remain before reporting
+  `cleared`; a cleanup failure is reported as an error and the saved
+  opt-in is kept, never reported as revoked. Deleting
+  `~/.agent-reach/browser/home` entirely also removes the trust. An older
+  fork version may have imported CAs into the ordinary HOME's
+  `~/.pki/nssdb`; current code never touches that database and does not
+  auto-clear it — `configure proxy-ca-sha256` surfaces a manual-migration
+  hint when such a database exists, and those certificates must be
+  inspected/removed manually if unwanted.
+- **Browser CA trust and upstream proxy TLS are separate.** The
+  fingerprint opt-in above selects one CA for the browser's NSS database
+  (trust for sites reached through a TLS-terminating proxy). It does not
+  pin the relay's connection to an `https` upstream proxy: that hop is
+  verified against the system roots plus `SSL_CERT_FILE` when set, and a
+  verification failure (or an unloadable `SSL_CERT_FILE`) refuses the
+  connection before any credentials are sent.
 - **Authenticated proxies go through a loopback relay** owned by the
   browser watcher: the browser connects to `127.0.0.1` on a random port
   without credentials, and only the relay adds `Proxy-Authorization`.
   Credentials are handed to the watcher through a one-shot 0600 file
   (deleted on read), never via process arguments or environment, and
-  are stripped from the watcher/browser environment. The relay accepts
-  `CONNECT` to ports 80/443/8080/8443 only, caps concurrent
-  connections, and applies handshake/connect/idle timeouts. It lives
-  only as long as the browser session.
-- **Upstream protocol rules:** an `https` proxy is reached over
-  verified TLS (system roots plus `SSL_CERT_FILE` when set). Basic
-  credentials over cleartext `http` are refused when the upstream
-  resolves to a public address; loopback/private/link-local egress
-  proxies remain usable, and that hop is still cleartext on the local
-  network — prefer an https proxy where possible. Authenticated
-  proxies of other schemes (e.g. SOCKS) are refused explicitly rather
-  than silently dropping their credentials.
-- **Residual risk:** any same-account local process that finds the
-  relay's random loopback port while the browser session lives can use
-  it as a CONNECT proxy (it cannot read the credentials from it). The
-  relay is a local auth gateway for one browser, not an isolation
-  boundary against same-account processes.
+  are stripped from the watcher/browser environment. If a proxy is
+  configured but the handoff cannot be delivered or read (spawn failure,
+  unreadable or empty handoff file), startup fails explicitly and the
+  handoff file is cleaned up — the browser is never launched directly as
+  a silent fallback. The relay accepts `CONNECT` to ports
+  80/443/8080/8443 only, caps concurrent connections, applies
+  handshake/connect/idle timeouts, and lives only as long as the browser
+  session. The POSIX system-Chrome pipe fallback uses the same relay;
+  the Windows system-Chrome fallback has no relay owner and refuses
+  authenticated proxies explicitly instead of dropping their credentials.
+- **Cleartext credentials are off by default.** Basic credentials are
+  sent only over verified TLS to an `https` proxy, unless one exact local
+  endpoint is explicitly approved:
+  `agent-reach configure proxy-allow-plaintext-local <host:port>`
+  (or `AGENT_REACH_PROXY_ALLOW_PLAINTEXT_LOCAL`, which takes precedence
+  over the saved config). Approval requires both the exact host:port
+  match and every resolved address being non-global
+  (loopback/private/link-local), re-checked per connection; "non-global"
+  alone never approves cleartext, and a listed public endpoint is still
+  refused. That approved hop is still cleartext on the local network —
+  prefer an https proxy where possible. Authenticated proxies of other
+  schemes (e.g. SOCKS) are refused explicitly rather than silently
+  dropping their credentials.
+- **Residual risk — no caller authentication, shared hosts unsupported:**
+  the relay cannot authenticate its caller. A per-session token cannot be
+  carried by Chrome's `--proxy-server` flag, and the Playwright proxy-auth
+  interceptor is the mechanism that already failed against authenticated
+  egress proxies (the reason this relay exists), so token authentication
+  is not viable for the supported browser paths; the mitigations are the
+  random loopback port, session-only lifetime, CONNECT port allowlist and
+  connection caps. Any process in the same network namespace that finds
+  the port while the browser session lives can use the relay as a CONNECT
+  proxy (it cannot read the credentials from it). Do not use an
+  authenticated proxy through Agent Reach on a shared host with untrusted
+  same-account or same-network-namespace processes; that environment is
+  outside the supported boundary. The relay is a local auth gateway for
+  one browser, not an isolation boundary against local processes.

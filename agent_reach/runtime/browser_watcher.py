@@ -29,8 +29,15 @@ from urllib.parse import unquote, urlsplit
 from . import bridge, browser
 
 
-def _launch_with_pipe(chrome: str, url: str, *, headless: bool = True):
-    """Start Chrome with the CDP pipe on its fds 3 (commands in) and 4 (replies out)."""
+def _launch_with_pipe(chrome: str, url: str, *, headless: bool = True, proxy: Optional[str] = None):
+    """Start Chrome with the CDP pipe on its fds 3 (commands in) and 4 (replies out).
+
+    An authenticated proxy goes through the same loopback relay as the
+    Cloak path: --proxy-server cannot carry credentials, so handing Chrome
+    the bare upstream endpoint would silently drop its auth. A refused
+    proxy configuration raises ProxyRelayError before Chrome starts.
+    """
+    proxy_server = _proxy_server_for(proxy)
     if sys.platform == "win32":  # pragma: no cover
         raise NotImplementedError("pipe launch is not supported on Windows")
     import fcntl
@@ -51,7 +58,7 @@ def _launch_with_pipe(chrome: str, url: str, *, headless: bool = True):
 
     try:
         proc = subprocess.Popen(
-            browser.chrome_argv(chrome, url, pipe=True, headless=headless),
+            browser.chrome_argv(chrome, url, pipe=True, headless=headless, proxy_server=proxy_server),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             close_fds=False,  # Python fds are non-inheritable by default; only 3/4 get through
             preexec_fn=place_pipe,  # noqa: PLW1509 - single-threaded here
@@ -106,20 +113,36 @@ def _browser_env() -> dict:
 def _consume_proxy_handoff() -> Optional[str]:
     """Read the one-shot 0600 proxy handoff file and delete it immediately.
 
-    Falls back to the legacy REACH_BROWSER_PROXY variable (popped so child
-    processes do not inherit it) for direct/test invocation.
+    A configured-but-unreadable or empty handoff raises ProxyRelayError:
+    when a proxy was configured, failing to receive it is a startup
+    failure, never a reason to launch the browser directly. Only a truly
+    absent handoff (no proxy configured) returns None. The legacy
+    REACH_BROWSER_PROXY variable (popped so child processes do not inherit
+    it) is held to the same rule for direct/test invocation.
     """
-    path = os.environ.pop("REACH_BROWSER_PROXY_FILE", "")
-    if path:
+    path = os.environ.pop("REACH_BROWSER_PROXY_FILE", None)
+    if path is not None:
         try:
             with open(path, encoding="utf-8") as handle:
-                return handle.read().strip() or None
-        except OSError:
-            return None
+                value = handle.read().strip()
+        except OSError as exc:
+            raise ProxyRelayError(
+                "configured proxy handoff could not be read; refusing to "
+                "launch the browser without the configured proxy") from exc
         finally:
             with contextlib.suppress(OSError):
                 os.unlink(path)
-    return os.environ.pop("REACH_BROWSER_PROXY", None)
+        if not value:
+            raise ProxyRelayError(
+                "configured proxy handoff was empty; refusing to launch "
+                "the browser without the configured proxy")
+        return value
+    legacy = os.environ.pop("REACH_BROWSER_PROXY", None)
+    if legacy is not None and not legacy.strip():
+        raise ProxyRelayError(
+            "configured proxy was empty; refusing to launch the browser "
+            "without the configured proxy")
+    return legacy.strip() if legacy else None
 
 
 def _resolve_upstream(host: str, port: int) -> list:
@@ -140,25 +163,81 @@ def _resolve_upstream(host: str, port: int) -> list:
     return addresses
 
 
+def _plaintext_local_endpoints() -> tuple:
+    """Exact endpoints approved for cleartext proxy credentials, if any.
+
+    The parent hands the effective list over as
+    REACH_BROWSER_PROXY_PLAINTEXT_LOCAL (the watcher may run under a Python
+    without yaml); direct invocation may set
+    AGENT_REACH_PROXY_ALLOW_PLAINTEXT_LOCAL or the saved config instead.
+    Malformed approval is a configuration error, not an empty approval.
+    """
+    for name in ("REACH_BROWSER_PROXY_PLAINTEXT_LOCAL",
+                 "AGENT_REACH_PROXY_ALLOW_PLAINTEXT_LOCAL"):
+        raw = os.environ.get(name, "").strip()
+        if raw:
+            try:
+                return browser.normalize_plaintext_local_endpoints(raw)
+            except ValueError as exc:
+                raise ProxyRelayError(str(exc)) from None
+    try:
+        return browser.proxy_plaintext_local_endpoints()
+    except Exception as exc:  # noqa: BLE001
+        if exc.__class__.__name__ in ("ReachError", "ValueError"):
+            raise ProxyRelayError(str(exc)) from None
+        return ()  # no yaml under the Cloak Python: no readable config
+
+
+def _plaintext_local_approved(host: str, port: int, addresses: list) -> bool:
+    """True only for an explicitly approved exact local endpoint.
+
+    Both conditions are required: the exact host:port was opted in via
+    `configure proxy-allow-plaintext-local` (or its env equivalent), and
+    every resolved address is non-global (loopback/private/link-local).
+    "Non-global" alone never approves cleartext credentials, and listing a
+    public endpoint does not approve it either.
+    """
+    if (host.lower(), port) not in _plaintext_local_endpoints():
+        return False
+    return all(not ipaddress.ip_address(a).is_global for a in addresses)
+
+
+def _refuse_cleartext() -> ProxyRelayError:
+    return ProxyRelayError(
+        "refusing to send proxy credentials over cleartext http; use an "
+        "https proxy, or explicitly approve this exact local endpoint with "
+        "`agent-reach configure proxy-allow-plaintext-local <host:port>`")
+
+
 def _upstream_tls_context() -> ssl.SSLContext:
-    """Verified TLS for an https upstream proxy; CA from SSL_CERT_FILE if set."""
+    """Verified TLS for an https upstream proxy; CA from SSL_CERT_FILE if set.
+
+    Verification is against the system roots plus SSL_CERT_FILE. This is
+    deliberately separate from the browser CA fingerprint opt-in, which
+    selects one CA for the browser's NSS database and does not pin the
+    upstream proxy's certificate. A configured bundle that cannot be loaded
+    is an explicit error, not a silent fallback to other roots.
+    """
     context = ssl.create_default_context()
     bundle = os.environ.get("SSL_CERT_FILE", "")
     if bundle:
-        with contextlib.suppress(OSError, ssl.SSLError):
+        try:
             context.load_verify_locations(cafile=bundle)
+        except (OSError, ssl.SSLError) as exc:
+            raise ProxyRelayError(
+                "SSL_CERT_FILE could not be loaded for upstream proxy TLS "
+                "verification") from exc
     return context
 
 
 def _connect_upstream(scheme: str, host: str, port: int):
     addresses = _resolve_upstream(host, port)
-    if scheme == "http" and any(ipaddress.ip_address(a).is_global for a in addresses):
-        # Basic credentials must not cross a public network in cleartext.
-        # Loopback/private/link-local egress proxies (the local-host case)
-        # stay usable; anything else needs an https proxy.
-        raise ProxyRelayError(
-            "refusing to send proxy credentials over cleartext http to a "
-            "public upstream; use an https proxy")
+    if scheme == "http" and not _plaintext_local_approved(host, port, addresses):
+        # Basic credentials travel in cleartext on this hop. Default is
+        # verified TLS (https proxy); cleartext needs the exact local
+        # endpoint explicitly approved, re-checked on every connection so
+        # a DNS change to a public address revokes it in practice.
+        raise _refuse_cleartext()
     last_error = None
     for address in addresses:
         try:
@@ -200,9 +279,15 @@ def _relay_connection(client, scheme, upstream_host, upstream_port, auth_header)
     browser therefore talks to a loopback relay with no credentials; only
     this hop adds Proxy-Authorization. The relay accepts CONNECT to a
     small port allowlist only, with handshake/connect/idle timeouts.
-    Residual risk, stated plainly: any same-account local process that
-    finds the random loopback port while the browser session lives can
-    use the relay; it cannot read the credentials from it.
+    Residual risk, stated plainly: the relay has no caller authentication.
+    A per-session token cannot be carried by Chrome's --proxy-server flag,
+    and the Playwright proxy-auth interceptor is the mechanism that already
+    failed against authenticated egress proxies (the reason this relay
+    exists), so token auth is not viable for the browser paths supported
+    here. Any process in the same network namespace that finds the random
+    loopback port while the browser session lives can use the relay as a
+    CONNECT proxy; it cannot read the credentials from it. Shared hosts
+    with untrusted local processes are outside the supported boundary.
     """
     upstream = None
     try:
@@ -273,12 +358,10 @@ def _start_proxy_relay(proxy):
             f"authenticated {parsed.scheme} proxies are not relayed; "
             "use an http or https proxy")
     if parsed.scheme == "http":
-        # Fail at startup, not per connection, for public cleartext auth.
+        # Fail at startup, not per connection, for unapproved cleartext auth.
         addresses = _resolve_upstream(parsed.hostname, parsed.port)
-        if any(ipaddress.ip_address(a).is_global for a in addresses):
-            raise ProxyRelayError(
-                "refusing to send proxy credentials over cleartext http to a "
-                "public upstream; use an https proxy")
+        if not _plaintext_local_approved(parsed.hostname, parsed.port, addresses):
+            raise _refuse_cleartext()
     credentials = unquote(parsed.username) + ":" + unquote(parsed.password or "")
     auth_header = b"Proxy-Authorization: Basic " + base64.b64encode(credentials.encode())
     server = socket.socket()
@@ -312,16 +395,29 @@ def _start_proxy_relay(proxy):
     return port
 
 
+def _proxy_server_for(proxy) -> str:
+    """Browser-facing proxy endpoint for `proxy` ("" when none configured).
+
+    Authenticated proxies are fronted by the loopback relay; unauthenticated
+    ones are passed through as scheme/host/port (no credentials exist to
+    protect). Refused configurations raise ProxyRelayError.
+    """
+    if not proxy:
+        return ""
+    relay_port = _start_proxy_relay(proxy)
+    if relay_port is not None:
+        return "http://127.0.0.1:" + str(relay_port)
+    parsed = urlsplit(proxy if "://" in proxy else "http://" + proxy)
+    if not parsed.hostname or not parsed.port:
+        raise ProxyRelayError("configured proxy has no usable host:port")
+    host = "[" + parsed.hostname + "]" if ":" in parsed.hostname else parsed.hostname
+    return parsed.scheme + "://" + str(host) + ":" + str(parsed.port)
+
+
 def _cloak_proxy_options(proxy):
     if not proxy:
         return None
-    relay_port = _start_proxy_relay(proxy)
-    if relay_port is not None:
-        return {"server": "http://127.0.0.1:" + str(relay_port),
-                "bypass": "localhost,127.0.0.1,[::1]"}
-    parsed = urlsplit(proxy if "://" in proxy else "http://" + proxy)
-    host = "[" + parsed.hostname + "]" if parsed.hostname and ":" in parsed.hostname else parsed.hostname
-    return {"server": parsed.scheme + "://" + str(host) + ":" + str(parsed.port),
+    return {"server": _proxy_server_for(proxy),
             "bypass": "localhost,127.0.0.1,[::1]"}
 
 
@@ -349,6 +445,11 @@ def watch(idle: Optional[float] = None, poll: float = 2.0, *, launch: Optional[s
     """Run until the browser is gone. Returns why it stopped."""
     idle = browser.IDLE_LIMIT if idle is None else idle
     proxy = _consume_proxy_handoff() if launch is not None else None
+    if launch is not None and proxy is None:
+        # Direct invocation without a handoff: a proxy saved in config must
+        # still be honoured (or refused), never silently bypassed. The
+        # parent normally hands the effective proxy over explicitly.
+        proxy = browser.browser_proxy() or None
     fd = browser._open_lock(browser.watcher_lock_path())
     proc = conn = ctx = bridge_proc = None
     try:
@@ -363,7 +464,8 @@ def watch(idle: Optional[float] = None, poll: float = 2.0, *, launch: Optional[s
             if cloak:
                 ctx = _launch_cloak(launch, headless=headless, proxy=proxy)
             else:
-                proc, conn = _launch_with_pipe(chrome or browser.ensure_chrome(), "about:blank", headless=headless)
+                proc, conn = _launch_with_pipe(chrome or browser.ensure_chrome(), "about:blank",
+                                               headless=headless, proxy=proxy)
                 _load_extension(conn)
             browser.update_state(running_backend="cloakbrowser" if cloak else "chrome",
                                  profile_backend="cloakbrowser" if cloak else "chrome", headless=headless)
@@ -434,7 +536,13 @@ def main() -> None:
     parser.add_argument("--cloak", action="store_true", help="use CloakBrowser's public launcher")
     parser.add_argument("--headed", action="store_true", help="show a window for human login")
     ns = parser.parse_args()
-    reason = watch(ns.idle, launch=ns.launch, chrome=ns.chrome, cloak=ns.cloak, headless=not ns.headed)
+    try:
+        reason = watch(ns.idle, launch=ns.launch, chrome=ns.chrome, cloak=ns.cloak, headless=not ns.headed)
+    except ProxyRelayError as exc:
+        # Configured proxy refused/undelivered: startup failure, no direct
+        # fallback was attempted.
+        print(f"browser launch refused: {exc}", file=sys.stderr, flush=True)
+        sys.exit(1)
     print(reason, file=sys.stderr, flush=True)
     sys.exit(0 if reason in ("browser closed", "closed after idle") else 1)
 

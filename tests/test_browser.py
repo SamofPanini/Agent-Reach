@@ -224,6 +224,7 @@ def test_cloak_launcher_shares_profile_and_keeps_bridge_off_proxy(home, monkeypa
     launch = Mock(return_value=context)
     monkeypatch.setitem(sys.modules, "cloakbrowser", SimpleNamespace(launch_persistent_context=launch))
     monkeypatch.setenv("REACH_BROWSER_PROXY", "http://user:pass@127.0.0.1:7890")
+    monkeypatch.setenv("REACH_BROWSER_PROXY_PLAINTEXT_LOCAL", "127.0.0.1:7890")
     assert browser_watcher._launch_cloak("about:blank") is context
     kwargs = launch.call_args.kwargs
     assert launch.call_args.args == (str(browser.profile_dir()),)

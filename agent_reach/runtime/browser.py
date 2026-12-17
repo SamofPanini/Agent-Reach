@@ -146,20 +146,131 @@ def normalize_ca_fingerprint(value) -> Optional[str]:
     return text
 
 
-def proxy_ca_fingerprint() -> Optional[str]:
-    """Explicitly authorized proxy-CA fingerprint, or None (default).
+def proxy_ca_authorization() -> tuple:
+    """(fingerprint, source) for the proxy-CA opt-in; source is env/config/None.
 
     Opt-in only, batch-1 style: `AGENT_REACH_PROXY_CA_SHA256` env var or
-    `agent-reach configure proxy-ca-sha256 <fingerprint>`. Without it no
-    CA is ever imported and behaviour matches upstream.
+    `agent-reach configure proxy-ca-sha256 <fingerprint>`. The environment
+    takes precedence over the saved config, explicitly: when the env var is
+    set (including to "none", which disables the opt-in) the config value is
+    ignored. Callers that report authorization state must name the source so
+    clearing the config is never mistaken for revoking an env authorization.
+    Without either, no CA is ever imported and behaviour matches upstream.
+
+    This fingerprint authorizes importing one CA into the dedicated
+    browser's NSS database (trust for sites reached through a TLS-terminating
+    proxy). It is not a pin for the relay's TLS connection to an https
+    upstream proxy; that hop is verified against the system roots plus
+    SSL_CERT_FILE (see browser_watcher._upstream_tls_context).
     """
     raw = os.environ.get("AGENT_REACH_PROXY_CA_SHA256", "").strip()
+    try:
+        if raw:
+            return normalize_ca_fingerprint(raw), "env"
+        saved = ""
+        with contextlib.suppress(Exception):
+            from agent_reach.config import Config
+
+            saved = str(Config(read_only=True).get("proxy_ca_sha256") or "").strip()
+        if saved:
+            return normalize_ca_fingerprint(saved), "config"
+    except ValueError as exc:
+        raise _ca_error(f"invalid proxy CA authorization: {exc}") from None
+    return None, None
+
+
+def proxy_ca_fingerprint() -> Optional[str]:
+    """Explicitly authorized proxy-CA fingerprint, or None (default)."""
+    return proxy_ca_authorization()[0]
+
+
+def normalize_plaintext_local_endpoints(value) -> tuple:
+    """Normalize an approved-plaintext-endpoint list to ((host, port), ...).
+
+    Accepts a comma-separated string (or iterable) of exact ``host:port``
+    endpoints, IPv6 hosts bracketed. Empty/"none" means no endpoint is
+    approved. Raises ValueError for anything else (schemes, credentials,
+    paths, missing ports): approval is for one exact local endpoint, never
+    a pattern.
+    """
+    if value is None:
+        return ()
+    items = value.split(",") if isinstance(value, str) else list(value)
+    endpoints = []
+    for item in items:
+        text = str(item).strip()
+        if text.lower() in ("", "none", "off", "false"):
+            continue
+        parsed = urllib.parse.urlsplit("//" + text)
+        try:
+            host, port = parsed.hostname, parsed.port
+        except ValueError:
+            host = port = None
+        if (not host or not port or parsed.username or parsed.password
+                or parsed.path not in ("", "/") or parsed.query or parsed.fragment
+                or any(ch.isspace() for ch in text)):
+            raise ValueError(
+                "proxy-allow-plaintext-local endpoints must be exact host:port "
+                "values (comma-separated), without scheme or credentials")
+        endpoint = (host.lower(), port)
+        if endpoint not in endpoints:
+            endpoints.append(endpoint)
+    return tuple(endpoints)
+
+
+def proxy_plaintext_local_authorization() -> tuple:
+    """(endpoints, source) approved for cleartext http proxy credentials.
+
+    Default: none approved, so Basic credentials are only ever sent over
+    verified TLS to an https proxy. A local cleartext egress proxy needs an
+    explicit opt-in naming its exact host:port:
+    `agent-reach configure proxy-allow-plaintext-local <host:port>` or
+    `AGENT_REACH_PROXY_ALLOW_PLAINTEXT_LOCAL`. The environment takes
+    precedence over the saved config, as with the CA fingerprint. Approval
+    only takes effect when the endpoint also resolves to non-global
+    (loopback/private/link-local) addresses; a public endpoint is refused
+    even if listed.
+    """
+    raw = os.environ.get("AGENT_REACH_PROXY_ALLOW_PLAINTEXT_LOCAL", "").strip()
+    saved = ""
     if not raw:
         with contextlib.suppress(Exception):
             from agent_reach.config import Config
 
-            raw = str(Config(read_only=True).get("proxy_ca_sha256") or "")
-    return normalize_ca_fingerprint(raw)
+            saved = str(Config(read_only=True).get("proxy_allow_plaintext_local") or "").strip()
+    try:
+        if raw:
+            return normalize_plaintext_local_endpoints(raw), "env"
+        if saved:
+            return normalize_plaintext_local_endpoints(saved), "config"
+    except ValueError as exc:
+        from .result import NEED_SETUP, ReachError
+
+        raise ReachError(NEED_SETUP, f"invalid plaintext-local approval: {exc}") from None
+    return (), None
+
+
+def proxy_plaintext_local_endpoints() -> tuple:
+    """Exact host:port endpoints approved for cleartext proxy credentials."""
+    return proxy_plaintext_local_authorization()[0]
+
+
+def format_plaintext_local_endpoints(endpoints) -> str:
+    """Render approved endpoints back to the comma-separated config form."""
+    return ",".join(
+        f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        for host, port in endpoints)
+
+
+def legacy_proxy_ca_db() -> Optional[Path]:
+    """Ordinary-HOME NSS db an older fork version may have imported CAs into.
+
+    The current code only trusts the dedicated browser HOME and never
+    touches ~/.pki/nssdb, so it cannot claim to auto-clear a legacy import:
+    callers surface this as a manual-migration hint instead.
+    """
+    legacy = home_dir() / ".pki" / "nssdb"
+    return legacy if (legacy / "cert9.db").exists() else None
 
 
 def browser_home_dir() -> Path:
@@ -188,6 +299,37 @@ def _ca_error(message: str):
              "are never ignored instead.")
 
 
+def _managed_ca_nicknames(certutil: str, nssdb: Path) -> list:
+    """Nicknames of Reach-managed proxy CAs currently in the dedicated db.
+
+    Raises _ca_error when the database cannot be listed: an unverifiable
+    trust state is never reported as clean.
+    """
+    listed = subprocess.run([certutil, "-d", f"sql:{nssdb}", "-L"],
+                            capture_output=True, timeout=15, text=True)
+    if listed.returncode != 0:
+        raise _ca_error("could not list the dedicated browser NSS database")
+    return re.findall(r"^(reach-proxy-ca-[0-9a-f]+)\s", listed.stdout or "", re.M)
+
+
+def _managed_ca_fingerprint(certutil: str, nssdb: Path, nickname: str):
+    shown = subprocess.run([certutil, "-d", f"sql:{nssdb}", "-L", "-n", nickname],
+                           capture_output=True, timeout=15, text=True)
+    if shown.returncode != 0:
+        return None
+    found = re.search(r"Fingerprint \(SHA-256\):\s*([0-9A-Fa-f:]+)", shown.stdout or "")
+    return normalize_ca_fingerprint(found[1]) if found else None
+
+
+def _delete_managed_ca(certutil: str, nssdb: Path, nickname: str) -> None:
+    result = subprocess.run([certutil, "-d", f"sql:{nssdb}", "-D", "-n", nickname],
+                            capture_output=True, timeout=15, text=True)
+    if result.returncode != 0:
+        raise _ca_error(
+            "could not remove a previously authorized proxy CA from the "
+            "dedicated browser NSS database; trust cleanup is incomplete")
+
+
 def ensure_proxy_ca_trusted() -> bool:
     """Import the one explicitly authorized proxy CA into the browser NSS db.
 
@@ -197,7 +339,13 @@ def ensure_proxy_ca_trusted() -> bool:
     NSS database (never the user's ~/.pki/nssdb), the import is verified
     by reading the fingerprint back, and any failure raises instead of
     silently continuing or ignoring certificate errors.
-    Returns True when a CA was imported/verified, False when not needed.
+
+    Rotation is closed-loop: after the current CA is verified, every other
+    Reach-managed CA left from a previous authorization is deleted, and the
+    database is listed again to prove only the currently authorized managed
+    CA remains. If an old CA cannot be removed, this raises rather than
+    launching with stale trust. Returns True when a CA was
+    imported/verified, False when not needed.
     """
     fingerprint = proxy_ca_fingerprint()
     if fingerprint is None or not browser_proxy():
@@ -233,11 +381,13 @@ def ensure_proxy_ca_trusted() -> bool:
                                      capture_output=True, timeout=15, text=True)
             if created.returncode != 0:
                 raise _ca_error("could not create the dedicated browser NSS database")
-        listed = subprocess.run([certutil, "-d", f"sql:{nssdb}", "-L"],
-                                capture_output=True, timeout=15, text=True)
-        if listed.returncode != 0:
-            raise _ca_error("could not list the dedicated browser NSS database")
-        if nickname not in listed.stdout:
+        existing = _managed_ca_nicknames(certutil, nssdb)
+        if nickname in existing and _managed_ca_fingerprint(certutil, nssdb, nickname) != fingerprint:
+            # Same nickname, different certificate (stale or colliding):
+            # remove it so the authorized certificate is what gets imported.
+            _delete_managed_ca(certutil, nssdb, nickname)
+            existing.remove(nickname)
+        if nickname not in existing:
             with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as handle:
                 handle.write(match)
                 temp_path = handle.name
@@ -251,33 +401,50 @@ def ensure_proxy_ca_trusted() -> bool:
                     os.unlink(temp_path)
             if imported.returncode != 0:
                 raise _ca_error("certutil refused to import the authorized proxy CA")
-        shown = subprocess.run([certutil, "-d", f"sql:{nssdb}", "-L", "-n", nickname],
-                               capture_output=True, timeout=15, text=True)
-        actual = normalize_ca_fingerprint(
-            (re.search(r"Fingerprint \(SHA-256\):\s*([0-9A-Fa-f:]+)", shown.stdout or "") or [None, ""])[1]
-        ) if shown.returncode == 0 else None
-        if actual != fingerprint:
+        if _managed_ca_fingerprint(certutil, nssdb, nickname) != fingerprint:
             raise _ca_error("imported proxy CA fingerprint could not be verified; "
                             "remove the dedicated browser home and retry")
+        # Rotation cleanup: only the currently authorized managed CA may
+        # remain trusted. Unmanaged certificates are not ours to delete.
+        for stale in _managed_ca_nicknames(certutil, nssdb):
+            if stale != nickname:
+                _delete_managed_ca(certutil, nssdb, stale)
+        remaining = _managed_ca_nicknames(certutil, nssdb)
+        if remaining != [nickname]:
+            raise _ca_error(
+                "dedicated browser NSS database does not contain exactly the "
+                "authorized proxy CA after rotation cleanup; refusing to launch")
     except subprocess.TimeoutExpired:
         raise _ca_error("certutil timed out while importing the authorized proxy CA") from None
     return True
 
 
 def remove_proxy_ca_trusted() -> bool:
-    """Remove the authorized proxy CA from the dedicated NSS db, if present."""
-    certutil = shutil.which("certutil")
+    """Remove every Reach-managed proxy CA from the dedicated NSS db.
+
+    Returns True when at least one certificate was removed, False when the
+    database provably holds no managed CA (including no database at all).
+    Raises _ca_error when removal or the post-removal verification fails:
+    a failed cleanup is never reported as revoked.
+    """
     nssdb = _proxy_ca_nssdb()
-    if not certutil or not (nssdb / "cert9.db").exists():
+    if not (nssdb / "cert9.db").exists():
         return False
-    listed = subprocess.run([certutil, "-d", f"sql:{nssdb}", "-L"],
-                            capture_output=True, timeout=15, text=True)
-    removed = False
-    for nickname in re.findall(r"^(reach-proxy-ca-[0-9a-f]+)\s", listed.stdout or "", re.M):
-        result = subprocess.run([certutil, "-d", f"sql:{nssdb}", "-D", "-n", nickname],
-                                capture_output=True, timeout=15)
-        removed = removed or result.returncode == 0
-    return removed
+    certutil = shutil.which("certutil")
+    if not certutil:
+        raise _ca_error("a dedicated browser NSS database exists but certutil "
+                        "is not available to remove/verify the proxy CA")
+    try:
+        nicknames = _managed_ca_nicknames(certutil, nssdb)
+        for nickname in nicknames:
+            _delete_managed_ca(certutil, nssdb, nickname)
+        remaining = _managed_ca_nicknames(certutil, nssdb)
+    except subprocess.TimeoutExpired:
+        raise _ca_error("certutil timed out while removing the proxy CA") from None
+    if remaining:
+        raise _ca_error("proxy CA removal could not be verified; a managed CA "
+                        "is still present in the dedicated browser NSS database")
+    return bool(nicknames)
 
 
 def browser_root() -> Path:
@@ -574,7 +741,16 @@ def can_load_extension() -> bool:
     return _load_state().get("backend") == "cloakbrowser" or sys.platform != "win32"
 
 
-def chrome_argv(exe: str, url: str, *, pipe: bool, headless: bool = True) -> List[str]:
+def chrome_argv(exe: str, url: str, *, pipe: bool, headless: bool = True,
+                proxy_server: Optional[str] = None) -> List[str]:
+    """Chrome argv; `proxy_server` overrides the configured proxy endpoint.
+
+    The watcher passes the loopback relay address here for authenticated
+    proxies ("" forces no proxy flag). Without an override only the
+    scheme/host/port of the configured proxy is used: --proxy-server cannot
+    carry credentials or a per-session token, which is exactly why the
+    relay exists and why it cannot authenticate its caller (see SECURITY.md).
+    """
     argv = [
         exe,
         "--remote-debugging-address=127.0.0.1",
@@ -585,15 +761,21 @@ def chrome_argv(exe: str, url: str, *, pipe: bool, headless: bool = True) -> Lis
     ]
     if headless:
         argv += ["--headless=new"]
-    proxy = browser_proxy()
-    if proxy:
-        # Chrome flags cannot carry proxy credentials; pass only scheme/host/port.
-        # The CloakBrowser path receives the full value via a 0600 handoff file.
-        parsed = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
-        if parsed.hostname and parsed.port:
-            host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
-            argv += [f"--proxy-server={parsed.scheme}://{host}:{parsed.port}",
+    if proxy_server is not None:
+        if proxy_server:
+            argv += [f"--proxy-server={proxy_server}",
                      "--proxy-bypass-list=localhost;127.0.0.1;[::1]"]
+    else:
+        proxy = browser_proxy()
+        if proxy:
+            # Chrome flags cannot carry proxy credentials; pass only
+            # scheme/host/port. Authenticated proxies must go through the
+            # watcher's relay (proxy_server override) or be refused.
+            parsed = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
+            if parsed.hostname and parsed.port:
+                host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+                argv += [f"--proxy-server={parsed.scheme}://{host}:{parsed.port}",
+                         "--proxy-bypass-list=localhost;127.0.0.1;[::1]"]
     if pipe:
         argv += ["--remote-debugging-pipe", "--enable-unsafe-extension-debugging"]
     if os.environ.get("AGENT_REACH_TEST_MOCK_KEYCHAIN") == "1":
@@ -715,7 +897,23 @@ def _watcher_env() -> dict:
         env["REACH_BROWSER_CA_SHA256"] = fingerprint
     else:
         env.pop("REACH_BROWSER_CA_SHA256", None)
+    # Approved cleartext endpoints are not secret; hand the effective
+    # (env-over-config) list to the watcher, which may run under a Python
+    # without yaml and so cannot read the config itself.
+    endpoints = proxy_plaintext_local_endpoints()
+    env.pop("AGENT_REACH_PROXY_ALLOW_PLAINTEXT_LOCAL", None)
+    if endpoints:
+        env["REACH_BROWSER_PROXY_PLAINTEXT_LOCAL"] = format_plaintext_local_endpoints(endpoints)
+    else:
+        env.pop("REACH_BROWSER_PROXY_PLAINTEXT_LOCAL", None)
     return env
+
+
+def proxy_has_credentials(proxy: str) -> bool:
+    if not proxy:
+        return False
+    parsed = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
+    return bool(parsed.username)
 
 
 def _write_proxy_handoff(proxy: str) -> Optional[Path]:
@@ -758,6 +956,19 @@ def _launch(url: str, *, headless: bool = True) -> None:
         ledger.remember_path(browser_root() / name, "browser lifecycle")
     update_state(started_at=time.time(), headless=headless)
     if not can_load_extension():
+        # Windows system-Chrome fallback: no watcher owns a relay here, and
+        # --proxy-server cannot carry credentials. Refuse an authenticated
+        # proxy explicitly instead of silently launching without its auth
+        # (which would fail per-site or, worse, look like a direct connect).
+        if proxy_has_credentials(browser_proxy()):
+            from .result import NEED_SETUP
+
+            raise ReachError(
+                NEED_SETUP,
+                "authenticated proxies are not supported by the Windows "
+                "system-Chrome fallback; the browser was not launched",
+                hint="Use the CloakBrowser backend (agent-reach browser setup) "
+                     "or an unauthenticated proxy for this fallback.")
         subprocess.Popen(chrome_argv(exe, url, pipe=False, headless=headless), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, **_detach_kwargs())
         if not wait_for(is_running, START_WAIT):
@@ -776,18 +987,38 @@ def _launch(url: str, *, headless: bool = True) -> None:
     _handoff = _write_proxy_handoff(browser_proxy())
     if _handoff is not None:
         _launch_env["REACH_BROWSER_PROXY_FILE"] = str(_handoff)
-    with os.fdopen(log_fd, "wb") as log:
-        proc = subprocess.Popen(
-            [_load_state().get("launcher_python") or sys.executable, "-m", "agent_reach.runtime.browser_watcher",
-             "--launch", url, "--chrome", exe, *(["--cloak"] if _load_state().get("backend") == "cloakbrowser" else []),
-             *([] if headless else ["--headed"])],
-            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-            env=_launch_env, **_detach_kwargs(),
-        )
+    proc = None
+    try:
+        with os.fdopen(log_fd, "wb") as log:
+            proc = subprocess.Popen(
+                [_load_state().get("launcher_python") or sys.executable, "-m", "agent_reach.runtime.browser_watcher",
+                 "--launch", url, "--chrome", exe, *(["--cloak"] if _load_state().get("backend") == "cloakbrowser" else []),
+                 *([] if headless else ["--headed"])],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                env=_launch_env, **_detach_kwargs(),
+            )
+    except OSError as exc:
+        # Configured proxy + failed spawn is a startup failure, never a
+        # silent direct launch; the credential handoff file is removed by
+        # the finally below either way.
+        raise ReachError(UPSTREAM_BROKEN,
+                         f"the Agent Reach browser watcher could not start: {exc.strerror or exc}") from None
+    finally:
+        # Spawn failure, or a watcher that already exited before taking
+        # over, must not leave the credential handoff on disk. A live
+        # watcher consumes (reads + deletes) it before launching anything;
+        # the failure path below removes any leftover after the wait.
+        if _handoff is not None and (proc is None or proc.poll() is not None):
+            with contextlib.suppress(OSError):
+                _handoff.unlink()
     if not wait_for(lambda: is_running() or proc.poll() is not None, START_WAIT, interval=0.2) or not is_running():
+        if _handoff is not None:
+            with contextlib.suppress(OSError):
+                _handoff.unlink()
         tail = ""
         with contextlib.suppress(OSError):
-            tail = watcher_log_path().read_text("utf-8", "replace").strip().splitlines()[-1][:300]
+            lines = watcher_log_path().read_text("utf-8", "replace").strip().splitlines()
+            tail = lines[-1][:300] if lines else ""
         raise ReachError(UPSTREAM_BROKEN, "the Agent Reach browser did not open" + (f": {tail}" if tail else ""))
 
 

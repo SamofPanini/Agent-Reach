@@ -23,6 +23,8 @@ def _fake_config(monkeypatch, saved):
             pass
 
         def get(self, key):
+            if isinstance(saved, dict):
+                return saved.get(key)
             return saved if key == "proxy" else None
 
     monkeypatch.setattr(config_mod, "Config", FakeConfig)
@@ -58,7 +60,7 @@ def test_chrome_argv_proxy_server_has_no_credentials(monkeypatch):
     assert not any("secret" in a or "user:" in a for a in argv)
 
 
-def test_proxy_relay_injects_auth_upstream():
+def test_proxy_relay_injects_auth_upstream(monkeypatch):
     import base64
     import socket
     import threading
@@ -86,6 +88,8 @@ def test_proxy_relay_injects_auth_upstream():
     thread.start()
     while "port" not in received:
         pass
+    monkeypatch.setenv("REACH_BROWSER_PROXY_PLAINTEXT_LOCAL",
+                       f"127.0.0.1:{received['port']}")
     relay_port = browser_watcher._start_proxy_relay(
         f"http://user:secret@127.0.0.1:{received['port']}")
     assert relay_port
@@ -173,15 +177,9 @@ def test_ca_matching_cert_imported_into_dedicated_db(_home, monkeypatch, tmp_pat
     monkeypatch.setenv("AGENT_REACH_PROXY_CA_SHA256",
                        ":".join(fingerprint[i:i + 2] for i in range(0, 64, 2)).upper())
     monkeypatch.setattr(browser.shutil, "which", lambda name: "/usr/bin/certutil")
-    calls = []
-
-    def fake_run(argv, **kwargs):
-        calls.append(argv)
-        if "-L" in argv and "-n" in argv:
-            return sp.CompletedProcess(argv, 0, stdout=f"Fingerprint (SHA-256):\n        {fingerprint}\n")
-        return sp.CompletedProcess(argv, 0, stdout="")
-
-    monkeypatch.setattr(browser.subprocess, "run", fake_run)
+    fake = _FakeCertutil()
+    calls = fake.calls
+    monkeypatch.setattr(browser.subprocess, "run", fake.run)
     assert browser.ensure_proxy_ca_trusted() is True
     db_args = [a for argv in calls for a in argv if a.startswith("sql:")]
     assert db_args and all("browser/home/.pki/nssdb" in a for a in db_args)
@@ -248,13 +246,14 @@ def _relay_upstream(received):
     return received["port"]
 
 
-def test_relay_rejects_non_connect_and_bad_port():
+def test_relay_rejects_non_connect_and_bad_port(monkeypatch):
     import socket
 
     from agent_reach.runtime import browser_watcher
 
     received = {}
     port = _relay_upstream(received)
+    monkeypatch.setenv("REACH_BROWSER_PROXY_PLAINTEXT_LOCAL", f"127.0.0.1:{port}")
     relay = browser_watcher._start_proxy_relay(f"http://user:secret@127.0.0.1:{port}")
     with socket.create_connection(("127.0.0.1", relay), timeout=5) as client:
         client.sendall(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
@@ -285,6 +284,7 @@ def test_relay_connection_cap(monkeypatch):
 
     received = {}
     port = _relay_upstream(received)
+    monkeypatch.setenv("REACH_BROWSER_PROXY_PLAINTEXT_LOCAL", f"127.0.0.1:{port}")
     monkeypatch.setattr(browser_watcher, "_RELAY_MAX_CONNECTIONS", 1)
     relay = browser_watcher._start_proxy_relay(f"http://user:secret@127.0.0.1:{port}")
     first = socket.create_connection(("127.0.0.1", relay), timeout=5)
@@ -316,3 +316,404 @@ def test_watcher_env_has_no_proxy_credentials(_home, monkeypatch):
     env = browser._watcher_env()
     assert not any("secret" in v for v in env.values())
     assert "HTTPS_PROXY" not in env and "REACH_BROWSER_PROXY" not in env
+
+
+# ── Dot AR-01 v3: CA lifecycle, plaintext opt-in, handoff failure ──
+
+class _FakeCertutil:
+    """Stateful certutil stand-in: nickname -> SHA-256 fingerprint."""
+
+    def __init__(self, db=None, fail_delete=()):
+        self.db = dict(db or {})
+        self.fail_delete = set(fail_delete)
+        self.calls = []
+
+    def run(self, argv, **kwargs):
+        import hashlib
+        import ssl
+        import subprocess as sp
+        from pathlib import Path
+
+        self.calls.append(argv)
+        if "-N" in argv:
+            db_dir = Path(argv[argv.index("-d") + 1][len("sql:"):])
+            db_dir.mkdir(parents=True, exist_ok=True)
+            (db_dir / "cert9.db").touch()
+            return sp.CompletedProcess(argv, 0, stdout="")
+        if "-A" in argv:
+            nickname = argv[argv.index("-n") + 1]
+            pem = Path(argv[argv.index("-i") + 1]).read_text()
+            der = ssl.PEM_cert_to_DER_cert(pem)
+            self.db[nickname] = hashlib.sha256(der).hexdigest()
+            return sp.CompletedProcess(argv, 0, stdout="")
+        if "-D" in argv:
+            nickname = argv[argv.index("-n") + 1]
+            if nickname in self.fail_delete:
+                return sp.CompletedProcess(argv, 1, stdout="", stderr="boom")
+            self.db.pop(nickname, None)
+            return sp.CompletedProcess(argv, 0, stdout="")
+        if "-L" in argv and "-n" in argv:
+            nickname = argv[argv.index("-n") + 1]
+            if nickname not in self.db:
+                return sp.CompletedProcess(argv, 1, stdout="", stderr="not found")
+            return sp.CompletedProcess(
+                argv, 0, stdout=f"Fingerprint (SHA-256):\n        {self.db[nickname]}\n")
+        if "-L" in argv:
+            lines = "".join(f"{nick}    CT,C,C\n" for nick in self.db)
+            return sp.CompletedProcess(argv, 0, stdout=lines)
+        return sp.CompletedProcess(argv, 0, stdout="")
+
+
+def _ca_setup(_home, monkeypatch, tmp_path, fake):
+    cert, fingerprint = _self_signed(tmp_path)
+    _fake_config(monkeypatch, "http://127.0.0.1:7890")
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+    monkeypatch.setenv("AGENT_REACH_PROXY_CA_SHA256", fingerprint)
+    monkeypatch.setattr(browser.shutil, "which", lambda name: "/usr/bin/certutil")
+    monkeypatch.setattr(browser.subprocess, "run", fake.run)
+    # Pretend the dedicated db already exists so -N is skipped.
+    nssdb = browser._proxy_ca_nssdb()
+    nssdb.mkdir(parents=True)
+    (nssdb / "cert9.db").touch()
+    return fingerprint
+
+
+def test_ca_rotation_removes_previous_managed_ca(_home, monkeypatch, tmp_path):
+    old = "reach-proxy-ca-" + "a" * 16
+    fake = _FakeCertutil({old: "a" * 64, "someone-elses-ca": "b" * 64})
+    fingerprint = _ca_setup(_home, monkeypatch, tmp_path, fake)
+    assert browser.ensure_proxy_ca_trusted() is True
+    managed = [n for n in fake.db if n.startswith("reach-proxy-ca-")]
+    assert managed == ["reach-proxy-ca-" + fingerprint[:16]]
+    assert fake.db["someone-elses-ca"] == "b" * 64  # unmanaged cert untouched
+
+
+def test_ca_rotation_cleanup_failure_refuses_launch(_home, monkeypatch, tmp_path):
+    from agent_reach.runtime.result import ReachError
+
+    old = "reach-proxy-ca-" + "a" * 16
+    fake = _FakeCertutil({old: "a" * 64}, fail_delete={old})
+    _ca_setup(_home, monkeypatch, tmp_path, fake)
+    with pytest.raises(ReachError, match="cleanup is incomplete"):
+        browser.ensure_proxy_ca_trusted()
+    assert old in fake.db  # stale trust remains, and success was not reported
+
+
+def test_ca_revoke_removes_and_verifies_absent(_home, monkeypatch, tmp_path):
+    fake = _FakeCertutil({"reach-proxy-ca-" + "a" * 16: "a" * 64,
+                          "reach-proxy-ca-" + "b" * 16: "b" * 64,
+                          "someone-elses-ca": "c" * 64})
+    _ca_setup(_home, monkeypatch, tmp_path, fake)
+    assert browser.remove_proxy_ca_trusted() is True
+    assert list(fake.db) == ["someone-elses-ca"]
+    assert browser.remove_proxy_ca_trusted() is False  # verified absent
+
+
+def test_ca_revoke_failure_raises(_home, monkeypatch, tmp_path):
+    from agent_reach.runtime.result import ReachError
+
+    nick = "reach-proxy-ca-" + "a" * 16
+    fake = _FakeCertutil({nick: "a" * 64}, fail_delete={nick})
+    _ca_setup(_home, monkeypatch, tmp_path, fake)
+    with pytest.raises(ReachError):
+        browser.remove_proxy_ca_trusted()
+    assert nick in fake.db
+
+
+def test_ca_authorization_env_precedence_over_config(monkeypatch):
+    _fake_config(monkeypatch, {"proxy_ca_sha256": "b" * 64})
+    monkeypatch.delenv("AGENT_REACH_PROXY_CA_SHA256", raising=False)
+    assert browser.proxy_ca_authorization() == ("b" * 64, "config")
+    monkeypatch.setenv("AGENT_REACH_PROXY_CA_SHA256", "a" * 64)
+    assert browser.proxy_ca_authorization() == ("a" * 64, "env")
+    monkeypatch.setenv("AGENT_REACH_PROXY_CA_SHA256", "none")
+    assert browser.proxy_ca_authorization() == (None, "env")
+
+
+def test_configure_ca_clear_failure_is_not_reported_cleared(isolated_home, monkeypatch):
+    from agent_reach.config import Config
+    from agent_reach.runtime import manage
+    from agent_reach.runtime.result import ReachError
+
+    monkeypatch.delenv("AGENT_REACH_PROXY_CA_SHA256", raising=False)
+    manage.configure("proxy-ca-sha256", "a" * 64)
+
+    def boom():
+        raise ReachError("NEED_SETUP", "cleanup failed")
+
+    monkeypatch.setattr(browser, "remove_proxy_ca_trusted", boom)
+    with pytest.raises(ReachError, match="cleanup failed"):
+        manage.configure("proxy-ca-sha256", "none")
+    assert Config(read_only=True).get("proxy_ca_sha256") == "a" * 64
+
+
+def test_configure_ca_clear_warns_about_env_override(isolated_home, monkeypatch):
+    from agent_reach.config import Config
+    from agent_reach.runtime import manage
+
+    monkeypatch.setattr(browser, "remove_proxy_ca_trusted", lambda: True)
+    monkeypatch.setenv("AGENT_REACH_PROXY_CA_SHA256", "c" * 64)
+    result = manage.configure("proxy-ca-sha256", "none")
+    assert result["cleared"] is True and result["ca_verified_absent"] is True
+    assert result["env_override"] is True and "AGENT_REACH_PROXY_CA_SHA256" in result["warning"]
+    assert Config(read_only=True).get("proxy_ca_sha256") is None
+
+
+def test_configure_ca_legacy_home_hint_not_auto_cleared(isolated_home, monkeypatch):
+    from agent_reach.runtime import manage
+
+    monkeypatch.delenv("AGENT_REACH_PROXY_CA_SHA256", raising=False)
+    legacy = isolated_home / ".pki" / "nssdb"
+    legacy.mkdir(parents=True)
+    (legacy / "cert9.db").touch()
+    result = manage.configure("proxy-ca-sha256", "a" * 64)
+    assert "legacy_ca_migration" in result
+    assert "does not" in result["legacy_ca_migration"]
+    assert (legacy / "cert9.db").exists()  # hint only, never auto-cleared
+
+
+def test_plaintext_endpoint_normalization():
+    assert browser.normalize_plaintext_local_endpoints(None) == ()
+    assert browser.normalize_plaintext_local_endpoints("none") == ()
+    assert browser.normalize_plaintext_local_endpoints(
+        "Proxy.Local:8080, [::1]:3128") == (("proxy.local", 8080), ("::1", 3128))
+    for bad in ("http://127.0.0.1:8080", "user@127.0.0.1:8080", "127.0.0.1",
+                "127.0.0.1:99999", "127.0.0.1:8080/path"):
+        with pytest.raises(ValueError):
+            browser.normalize_plaintext_local_endpoints(bad)
+
+
+def test_configure_plaintext_local_save_clear_and_env_precedence(isolated_home, monkeypatch):
+    from agent_reach.config import Config
+    from agent_reach.runtime import manage
+    from agent_reach.runtime.result import ReachError
+
+    monkeypatch.delenv("AGENT_REACH_PROXY_ALLOW_PLAINTEXT_LOCAL", raising=False)
+    result = manage.configure("proxy-allow-plaintext-local", "127.0.0.1:7890")
+    assert result["effective_source"] == "config"
+    assert Config(read_only=True).get("proxy_allow_plaintext_local") == "127.0.0.1:7890"
+    assert browser.proxy_plaintext_local_authorization() == ((("127.0.0.1", 7890),), "config")
+    monkeypatch.setenv("AGENT_REACH_PROXY_ALLOW_PLAINTEXT_LOCAL", "10.0.0.2:3128")
+    assert browser.proxy_plaintext_local_authorization() == ((("10.0.0.2", 3128),), "env")
+    result = manage.configure("proxy-allow-plaintext-local", "none")
+    assert result["cleared"] is True and result["env_override"] is True
+    with pytest.raises(ReachError):
+        manage.configure("proxy-allow-plaintext-local", "http://127.0.0.1:7890")
+
+
+def test_relay_plaintext_unapproved_local_endpoint_refused(monkeypatch):
+    from agent_reach.runtime import browser_watcher
+
+    monkeypatch.delenv("REACH_BROWSER_PROXY_PLAINTEXT_LOCAL", raising=False)
+    monkeypatch.delenv("AGENT_REACH_PROXY_ALLOW_PLAINTEXT_LOCAL", raising=False)
+    _fake_config(monkeypatch, None)
+    received = {}
+    port = _relay_upstream(received)
+    with pytest.raises(browser_watcher.ProxyRelayError) as excinfo:
+        browser_watcher._start_proxy_relay(f"http://user:secret@127.0.0.1:{port}")
+    assert "secret" not in str(excinfo.value)
+    assert "heads" not in received
+    # Approved for a different port does not approve this endpoint.
+    monkeypatch.setenv("REACH_BROWSER_PROXY_PLAINTEXT_LOCAL", f"127.0.0.1:{port + 1}")
+    with pytest.raises(browser_watcher.ProxyRelayError):
+        browser_watcher._start_proxy_relay(f"http://user:secret@127.0.0.1:{port}")
+
+
+def test_relay_plaintext_approved_public_endpoint_still_refused(monkeypatch):
+    from agent_reach.runtime import browser_watcher
+
+    monkeypatch.setattr(browser_watcher, "_resolve_upstream",
+                        lambda host, port: ["93.184.216.34"])
+    monkeypatch.setenv("REACH_BROWSER_PROXY_PLAINTEXT_LOCAL", "proxy.example.com:8080")
+    with pytest.raises(browser_watcher.ProxyRelayError):
+        browser_watcher._start_proxy_relay("http://user:secret@proxy.example.com:8080")
+
+
+def test_upstream_https_tls_verification_failure_refused(monkeypatch):
+    import socket
+    import threading
+
+    from agent_reach.runtime import browser_watcher
+
+    received = {}
+
+    def plain_server():
+        server = socket.socket()
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        received["port"] = server.getsockname()[1]
+        conn, _ = server.accept()
+        conn.settimeout(5)
+        try:
+            received["data"] = conn.recv(4096)
+        except OSError:
+            received["data"] = b""
+        conn.close()
+        server.close()
+
+    threading.Thread(target=plain_server, daemon=True).start()
+    while "port" not in received:
+        pass
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    with pytest.raises(browser_watcher.ProxyRelayError, match="could not be verified"):
+        browser_watcher._connect_upstream("https", "127.0.0.1", received["port"])
+    assert b"secret" not in received.get("data", b"")
+    assert b"Basic" not in received.get("data", b"")
+
+
+def test_upstream_https_verified_tls_relays_auth(monkeypatch, tmp_path):
+    import base64
+    import shutil
+    import socket
+    import ssl
+    import subprocess
+    import threading
+
+    from agent_reach.runtime import browser_watcher
+
+    if not shutil.which("openssl"):
+        pytest.skip("openssl unavailable")
+    cert, key = tmp_path / "proxy.pem", tmp_path / "proxy.key"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048",
+                    "-keyout", str(key), "-out", str(cert), "-days", "1", "-nodes",
+                    "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"],
+                   capture_output=True, check=True)
+    received = {}
+
+    def tls_upstream():
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        server = socket.socket()
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        received["port"] = server.getsockname()[1]
+        conn, _ = server.accept()
+        with context.wrap_socket(conn, server_side=True) as tls:
+            data = b""
+            while b"\r\n\r\n" not in data:
+                data += tls.recv(4096)
+            received["head"] = data
+            tls.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        server.close()
+
+    threading.Thread(target=tls_upstream, daemon=True).start()
+    while "port" not in received:
+        pass
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+    monkeypatch.delenv("REACH_BROWSER_PROXY_PLAINTEXT_LOCAL", raising=False)
+    relay = browser_watcher._start_proxy_relay(
+        f"https://user:secret@127.0.0.1:{received['port']}")
+    with socket.create_connection(("127.0.0.1", relay), timeout=5) as client:
+        client.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        assert b"200 Connection Established" in client.recv(4096)
+    expected = base64.b64encode(b"user:secret")
+    assert b"Proxy-Authorization: Basic " + expected in received["head"]
+
+
+def test_handoff_failure_is_startup_failure_not_direct(_home, monkeypatch, tmp_path):
+    from agent_reach.runtime import browser_watcher
+
+    missing = tmp_path / "nope"
+    monkeypatch.setenv("REACH_BROWSER_PROXY_FILE", str(missing))
+    with pytest.raises(browser_watcher.ProxyRelayError, match="refusing to launch"):
+        browser_watcher.watch(launch="about:blank", cloak=True)
+
+    empty = tmp_path / "empty"
+    empty.write_text("  \n")
+    monkeypatch.setenv("REACH_BROWSER_PROXY_FILE", str(empty))
+    with pytest.raises(browser_watcher.ProxyRelayError, match="empty"):
+        browser_watcher._consume_proxy_handoff()
+    assert not empty.exists()  # cleaned up even on failure
+
+    monkeypatch.delenv("REACH_BROWSER_PROXY_FILE", raising=False)
+    monkeypatch.setenv("REACH_BROWSER_PROXY", "")
+    with pytest.raises(browser_watcher.ProxyRelayError, match="empty"):
+        browser_watcher._consume_proxy_handoff()
+
+
+def _launch_monkeypatch(monkeypatch):
+    monkeypatch.setattr(browser, "is_running", lambda: False)
+    monkeypatch.setattr(browser, "ensure_chrome", lambda: "/chrome")
+    monkeypatch.setattr(browser, "ensure_proxy_ca_trusted", lambda: False)
+    monkeypatch.setattr(browser, "_prepare_shared_profile", lambda: None)
+    monkeypatch.setattr(browser, "can_load_extension", lambda: True)
+    monkeypatch.setattr(browser, "extension_version", lambda: "1.0")
+    monkeypatch.setattr(browser, "browser_proxy",
+                        lambda: "http://user:secret@127.0.0.1:7890")
+
+
+def test_launch_spawn_failure_cleans_handoff(_home, monkeypatch):
+    from agent_reach.runtime.result import ReachError
+
+    _launch_monkeypatch(monkeypatch)
+    captured = {}
+
+    def boom(argv, **kwargs):
+        captured["handoff"] = kwargs["env"]["REACH_BROWSER_PROXY_FILE"]
+        raise OSError("no such python")
+
+    monkeypatch.setattr(browser.subprocess, "Popen", boom)
+    with pytest.raises(ReachError, match="could not start"):
+        browser._launch("about:blank")
+    from pathlib import Path
+    assert not Path(captured["handoff"]).exists()
+
+
+def test_launch_watcher_exit_cleans_handoff(_home, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from agent_reach.runtime.result import ReachError
+
+    _launch_monkeypatch(monkeypatch)
+    captured = {}
+
+    def fake_popen(argv, **kwargs):
+        captured["handoff"] = kwargs["env"]["REACH_BROWSER_PROXY_FILE"]
+        return SimpleNamespace(poll=lambda: 1)
+
+    monkeypatch.setattr(browser.subprocess, "Popen", fake_popen)
+    with pytest.raises(ReachError, match="did not open"):
+        browser._launch("about:blank")
+    assert not Path(captured["handoff"]).exists()
+
+
+def test_windows_fallback_refuses_authenticated_proxy(_home, monkeypatch):
+    from agent_reach.runtime.result import ReachError
+
+    _launch_monkeypatch(monkeypatch)
+    monkeypatch.setattr(browser, "can_load_extension", lambda: False)
+    monkeypatch.setattr(browser.subprocess, "Popen",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("launched")))
+    with pytest.raises(ReachError, match="authenticated proxies are not supported"):
+        browser._launch("about:blank")
+
+
+def test_pipe_chrome_proxy_goes_through_relay(monkeypatch):
+    from agent_reach.runtime import browser_watcher
+
+    received = {}
+    port = _relay_upstream(received)
+    monkeypatch.setenv("REACH_BROWSER_PROXY_PLAINTEXT_LOCAL", f"127.0.0.1:{port}")
+    server = browser_watcher._proxy_server_for(f"http://user:secret@127.0.0.1:{port}")
+    assert server.startswith("http://127.0.0.1:") and str(port) not in server
+    argv = browser.chrome_argv("/chrome", "about:blank", pipe=True, proxy_server=server)
+    assert f"--proxy-server={server}" in argv
+    assert not any("secret" in a for a in argv)
+    # Unapproved cleartext is refused before Chrome would start.
+    monkeypatch.delenv("REACH_BROWSER_PROXY_PLAINTEXT_LOCAL", raising=False)
+    _fake_config(monkeypatch, None)
+    with pytest.raises(browser_watcher.ProxyRelayError):
+        browser_watcher._launch_with_pipe(
+            "/chrome", "about:blank", proxy=f"http://user:secret@127.0.0.1:{port}")
+
+
+def test_watcher_env_carries_plaintext_approval_without_credentials(_home, monkeypatch):
+    _fake_config(monkeypatch, {"proxy_allow_plaintext_local": "127.0.0.1:7890"})
+    monkeypatch.delenv("AGENT_REACH_PROXY_ALLOW_PLAINTEXT_LOCAL", raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:secret@127.0.0.1:7890")
+    env = browser._watcher_env()
+    assert env["REACH_BROWSER_PROXY_PLAINTEXT_LOCAL"] == "127.0.0.1:7890"
+    assert not any("secret" in v for v in env.values())

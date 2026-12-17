@@ -1040,6 +1040,7 @@ CONFIG_KEYS = {"groq-key": "groq_api_key", "openai-key": "openai_api_key", "prox
                "github-use-env-token": "github_use_env_token",
                "skill-dir": "skill_dir",
                "proxy-ca-sha256": "proxy_ca_sha256",
+               "proxy-allow-plaintext-local": "proxy_allow_plaintext_local",
 }
 
 
@@ -1063,18 +1064,77 @@ def configure(key: str, value: str) -> dict:
         parsed = int(value)
     elif key == "proxy-ca-sha256":
         # Explicit opt-in for trusting one proxy CA in the dedicated
-        # browser only; "none" clears it and removes the imported cert.
+        # browser only; "none" revokes it. The environment variable takes
+        # precedence over this saved value, so results name the effective
+        # source and warn when an env authorization survives a config clear.
         from . import browser
 
         try:
             parsed = browser.normalize_ca_fingerprint(value)
         except ValueError as exc:
             raise ReachError(BAD_INPUT, str(exc)) from None
+        result = {"key": key, "saved": True}
+        legacy = browser.legacy_proxy_ca_db()
+        if legacy is not None:
+            result["legacy_ca_migration"] = (
+                f"an older version may have imported proxy CAs into {legacy}; "
+                "current code never touches that database and does not "
+                "auto-clear it — inspect/remove those certificates manually "
+                "(e.g. certutil -d sql:<path> -L / -D) if they are not wanted")
         if parsed is None:
+            # Remove and verify first: if cleanup fails this raises and the
+            # saved opt-in stays, so "cleared" is never reported for a CA
+            # that is still trusted.
+            removed = browser.remove_proxy_ca_trusted()
             Config().delete(CONFIG_KEYS[key])
-            with contextlib.suppress(Exception):
-                browser.remove_proxy_ca_trusted()
-            return {"key": key, "saved": True, "cleared": True}
+            result.update(cleared=True, ca_removed=removed, ca_verified_absent=True)
+            env_fingerprint, env_source = browser.proxy_ca_authorization()
+            if env_source == "env" and env_fingerprint:
+                result["env_override"] = True
+                result["warning"] = (
+                    "AGENT_REACH_PROXY_CA_SHA256 still authorizes a proxy CA "
+                    "and takes precedence over the cleared config; unset it "
+                    "to fully revoke")
+            return result
+        Config().set(CONFIG_KEYS[key], parsed)
+        _, effective_source = browser.proxy_ca_authorization()
+        result["effective_source"] = effective_source
+        if effective_source == "env":
+            result["warning"] = (
+                "AGENT_REACH_PROXY_CA_SHA256 is set and takes precedence "
+                "over the saved fingerprint")
+        return result
+    elif key == "proxy-allow-plaintext-local":
+        # Explicit opt-in for cleartext Basic credentials to one exact
+        # local endpoint; default is verified TLS only. "none" clears it.
+        # The environment variable takes precedence over the saved value.
+        from . import browser
+
+        try:
+            endpoints = browser.normalize_plaintext_local_endpoints(value)
+        except ValueError as exc:
+            raise ReachError(BAD_INPUT, str(exc)) from None
+        result = {"key": key, "saved": True}
+        if not endpoints:
+            Config().delete(CONFIG_KEYS[key])
+            result["cleared"] = True
+            env_endpoints, env_source = browser.proxy_plaintext_local_authorization()
+            if env_source == "env" and env_endpoints:
+                result["env_override"] = True
+                result["warning"] = (
+                    "AGENT_REACH_PROXY_ALLOW_PLAINTEXT_LOCAL still approves "
+                    "cleartext endpoints and takes precedence over the "
+                    "cleared config; unset it to fully revoke")
+            return result
+        Config().set(CONFIG_KEYS[key],
+                     browser.format_plaintext_local_endpoints(endpoints))
+        _, effective_source = browser.proxy_plaintext_local_authorization()
+        result["effective_source"] = effective_source
+        if effective_source == "env":
+            result["warning"] = (
+                "AGENT_REACH_PROXY_ALLOW_PLAINTEXT_LOCAL is set and takes "
+                "precedence over the saved endpoints")
+        return result
     else:
         parsed = value
     Config().set(CONFIG_KEYS[key], parsed)
