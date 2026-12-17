@@ -67,7 +67,7 @@ def run_cmd(
     argv: Sequence[str],
     *,
     timeout: float,
-    env: Optional[Mapping[str, str]] = None,
+    env: Optional[Mapping[str, Optional[str]]] = None,  # None value removes the variable
     cwd: Optional[str] = None,
     label: Optional[str] = None,
     input_data: Optional[str] = None,

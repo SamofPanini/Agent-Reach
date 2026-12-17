@@ -7,7 +7,8 @@ import json
 import os
 import re
 import urllib.error
-from urllib.parse import urlencode
+from typing import Dict, Optional
+from urllib.parse import quote, urlencode
 
 from agent_reach.runtime.result import (
     BAD_INPUT,
@@ -23,8 +24,16 @@ from agent_reach.runtime.run import CommandFailed, http_request, run_cmd
 from .base import Action, Channel, Param
 
 _API = "https://api.github.com"
+# GitHub naming rules as a whitelist, not a denylist: an owner is ASCII
+# alphanumerics or single hyphens (never leading/trailing/doubled, <=39
+# chars); a repo is ASCII alphanumerics plus . _ - (<=100 chars). In
+# particular "." / ".." / "..." can never parse as owner or repo, so a
+# crafted target like "../zen" cannot normalize into a non-repository API
+# path (/repos/../zen -> /zen) carrying the user's token.
 _TARGET_RE = re.compile(
-    r"^(?:https?://(?:www\.)?github\.com/)?([\w.-]+)/([\w.-]+?)(?:\.git)?"
+    r"^(?:https?://(?:www\.)?github\.com/)?"
+    r"([A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38})/"
+    r"([A-Za-z0-9._-]{1,100}?)(?:\.git)?"
     r"(?:/(?:issues|pull)/(\d+))?/?(?:[?#].*)?$"
 )
 _README_MAX_CHARS = 50_000
@@ -45,6 +54,9 @@ def _parse_target(target: str):
     if not m:
         raise ReachError(BAD_INPUT, "target must be owner/repo or a github.com repo/issue/PR link")
     owner, repo, number = m.groups()
+    if set(repo) == {"."}:
+        # All-dots repo (".", "..", ...): a path segment, not a repository.
+        raise ReachError(BAD_INPUT, "target must be owner/repo or a github.com repo/issue/PR link")
     return owner, repo, int(number) if number else None
 
 
@@ -67,7 +79,7 @@ def _env_token_allowed() -> bool:
 
 
 def _gh_get(path: str, timeout: float, accept: str = "application/vnd.github+json") -> bytes:
-    env = dict(_GH_READ_ONLY_ENV)
+    env: Dict[str, Optional[str]] = dict(_GH_READ_ONLY_ENV)
     if not _env_token_allowed():
         # Do not let gh pick up ambient tokens; its own stored login still works.
         env.update({"GH_TOKEN": None, "GITHUB_TOKEN": None})
@@ -170,18 +182,19 @@ class GitHubChannel(Channel):
     @staticmethod
     def _read(get, target: str, timeout: float) -> list:
         owner, repo, number = _parse_target(target)
+        base = f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
         if number is None:
-            info = json.loads(get(f"/repos/{owner}/{repo}", timeout / 2))
+            info = json.loads(get(base, timeout / 2))
             try:
-                readme = get(f"/repos/{owner}/{repo}/readme", timeout / 2, "application/vnd.github.raw")
+                readme = get(f"{base}/readme", timeout / 2, "application/vnd.github.raw")
                 readme_text = readme.decode("utf-8", errors="replace")[:_README_MAX_CHARS]
             except ReachError as exc:
                 if exc.code != NOT_FOUND:
                     raise
                 readme_text = None
             return [_repo_item(info, readme_text)]
-        issue = json.loads(get(f"/repos/{owner}/{repo}/issues/{number}", timeout / 2))
-        comments = json.loads(get(f"/repos/{owner}/{repo}/issues/{number}/comments?per_page=50", timeout / 2))
+        issue = json.loads(get(f"{base}/issues/{number}", timeout / 2))
+        comments = json.loads(get(f"{base}/issues/{number}/comments?per_page=50", timeout / 2))
         parts = [issue.get("body") or ""]
         for c in comments:
             parts.append(f"\n@{(c.get('user') or {}).get('login', '')}: {c.get('body') or ''}")

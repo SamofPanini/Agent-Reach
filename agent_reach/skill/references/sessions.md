@@ -12,14 +12,14 @@
 - 可以并行：同一平台最多同时 2 条，所有平台合计 4 条，多出来的排队，最多等 2 分钟，等不到才返回 `BUSY`。同一平台的两次搜索之间至少隔 10 秒。打开登录窗口、退出登录、重装浏览器会等正在跑的查询结束再做。
 - `agent-reach browser status` 查看状态，`browser setup` 准备内核和扩展，`browser stop` 关闭程序管理的浏览器。
 
-## 自动复用已有登录
+## 复用已有登录（默认不复制 Cookie）
 
-1. 第一次用某个网站时，如果用户的 Chrome 已连接 OpenCLI 扩展，程序把该站的登录（只限该站 Cookie）复制一次到专用浏览器。不复制整个浏览器目录、其他网站或密码库，也不改动来源浏览器。
-2. 复制成功后一直复用保存的会话，不按时间重新复制。Cookie 在不代表登录有效，以真实动作结果为准。
-3. 用户 Chrome 没连扩展时，不能承诺自动复用，也不能据此认定用户没登录；此时用 Reach 已保存的会话。
-4. 本机有多个浏览器都登录了该站时：`agent-reach browser profiles` 列出来源，`agent-reach browser use <ID>` 选定一个，不随机切换。
-5. `agent-reach login <渠道> --import-existing` 主动重新复制一次该站登录，不打开窗口。没找到可复制的登录，或 OpenCLI Bridge 没在运行时，返回 `NEED_SETUP`，已保存的会话不变。
-6. 用户本人在专用窗口里登录过，或执行过 `logout` / `remove`，就不再自动复制，避免已退出的登录复活。
+- 默认**不**从用户日常浏览器复制任何 Cookie，第一次用某个网站也不会自动复制。专用浏览器里没有保存的登录时，就当作未登录处理；不能承诺自动复用，也不能据此认定用户在日常浏览器里没登录。
+- 用户明确同意后，才可以按站开启复用：`agent-reach configure session-reuse-sites <渠道>[,<渠道>...]`（逗号分隔的渠道名，例如 `xiaohongshu,reddit`；也可以用环境变量 `AGENT_REACH_SESSION_REUSE_SITES`，格式相同）。只对列出的渠道生效，之后该站第一次需要登录时，把该站 Cookie（只限该站）从已连接 OpenCLI 扩展的日常浏览器复制一次到专用浏览器。不复制整个浏览器目录、其他网站或密码库，也不改动来源浏览器。关闭全部复用：`agent-reach configure session-reuse-sites none`。
+- 只想复制一次、不长期开启：`agent-reach login <渠道> --import-existing`，不打开窗口。没找到可复制的登录，或 OpenCLI Bridge 没在运行时，返回 `NEED_SETUP`，已保存的会话不变。
+- 复制成功后一直复用保存的会话，不按时间重新复制。Cookie 在不代表登录有效，以真实动作结果为准。
+- 本机有多个浏览器都登录了该站时：`agent-reach browser profiles` 列出来源，`agent-reach browser use <ID>` 选定一个，不随机切换。
+- 用户本人在专用窗口里登录过，或执行过 `logout` / `remove`，就不再自动复制（即使该站已开启复用），避免已退出的登录复活；要重新复制只能用 `--import-existing` 主动执行。
 
 ## 需要本人登录时
 
@@ -38,4 +38,4 @@
 
 - `agent-reach logout <渠道>`：清除专用浏览器里该站的登录和渠道自己的状态，其他网站保留。
 - `agent-reach remove <渠道>`：去掉渠道，同时清该站登录和存储，其他网站保留。清理失败时渠道记录保留并返回错误，用户可重试。
-- 两者之后都不再自动复制该站登录。
+- 两者之后都不再自动复制该站登录（见上节）；`--import-existing` 主动复制不受此限。

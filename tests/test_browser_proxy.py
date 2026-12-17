@@ -169,8 +169,6 @@ def test_ca_fingerprint_mismatch_refused(_home, monkeypatch, tmp_path):
 
 
 def test_ca_matching_cert_imported_into_dedicated_db(_home, monkeypatch, tmp_path):
-    import subprocess as sp
-
     cert, fingerprint = _self_signed(tmp_path)
     _fake_config(monkeypatch, "http://127.0.0.1:7890")
     monkeypatch.setenv("SSL_CERT_FILE", str(cert))

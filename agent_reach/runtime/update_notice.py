@@ -1,4 +1,10 @@
-"""Version notices from an explicit update --check only; no background process."""
+"""Version notices from an explicit update --check only; no background process.
+
+This is a hardened fork: the upstream repository below is consulted for
+*information* only (is a newer upstream release out?). Nothing here, and
+nothing in `agent-reach update`, ever downloads or installs upstream code
+over this build; see manage.update().
+"""
 
 from __future__ import annotations
 
@@ -17,6 +23,7 @@ from agent_reach.utils.paths import (
 
 from . import state
 
+#: Upstream, for release information only — never an install source.
 REPO = "Panniantong/Agent-Reach"
 FETCH_TIMEOUT = 10.0
 NOTES_MAX = 2000
@@ -27,10 +34,21 @@ def cache_path() -> Path:
 
 
 def version_tuple(v: str) -> tuple:
+    """Comparable tuple for "1.6.2" and fork builds like "1.6.2.post1".
+
+    A .postN fork build sorts after its upstream base and before the next
+    upstream release: (1, 6, 2) < (1, 6, 2, 1) < (1, 6, 3). Anything else
+    unparsable returns () so callers treat it as "no known version".
+    """
+    text = str(v).strip().lstrip("v")
+    base, sep, post = text.partition(".post")
     try:
-        return tuple(int(x) for x in str(v).strip().lstrip("v").split("."))
+        parts = tuple(int(x) for x in base.split("."))
+        if sep:
+            parts += (int(post),)
     except ValueError:
         return ()
+    return parts
 
 
 def fetch_latest(timeout: float = FETCH_TIMEOUT) -> dict:

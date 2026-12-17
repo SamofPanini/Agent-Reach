@@ -310,17 +310,45 @@ def test_vtt_to_text_accepts_standard_timing_separators_and_long_hours(timing):
         ("https://github.com/cli/cli.git", ("cli", "cli", None)),
         ("https://github.com/cli/cli/issues/42", ("cli", "cli", 42)),
         ("https://github.com/cli/cli/pull/7?x=1", ("cli", "cli", 7)),
+        ("owner/.github", ("owner", ".github", None)),
+        ("owner/repo.js", ("owner", "repo.js", None)),
+        ("owner/repo_name-1", ("owner", "repo_name-1", None)),
     ],
 )
 def test_github_target_forms(target, expected):
     assert _parse_target(target) == expected
 
 
-@pytest.mark.parametrize("bad", ["not a target", "https://gitlab.com/a/b/c/d", "a/b/c"])
+@pytest.mark.parametrize("bad", [
+    "not a target", "https://gitlab.com/a/b/c/d", "a/b/c",
+    # All-dots segments must never reach /repos/{owner}/{repo}: GitHub
+    # would normalize /repos/../zen to /zen, outside the repository API,
+    # with the configured token attached.
+    "../zen", "owner/..", "./repo", "owner/.", ".../...", "owner/...",
+    "https://github.com/../zen", "owner/repo/..",
+    # GitHub owner naming rules: no leading/trailing/doubled hyphens.
+    "-owner/repo", "owner-/repo", "owner--x/repo",
+    "own er/repo", "owner/re po", "..%2fzen/repo",
+])
 def test_github_rejects_other_targets(bad):
     with pytest.raises(ReachError) as info:
         _parse_target(bad)
     assert info.value.code == "BAD_INPUT"
+
+
+def test_github_read_quotes_path_segments():
+    from agent_reach.channels.github import GitHubChannel
+
+    seen = []
+
+    def fake_get(path, timeout, accept="application/vnd.github+json"):
+        seen.append(path)
+        if path.endswith("/readme"):
+            return b"readme"
+        return b'{"full_name": "owner/repo.js"}'
+
+    GitHubChannel._read(fake_get, "owner/repo.js", 10)
+    assert seen == ["/repos/owner/repo.js", "/repos/owner/repo.js/readme"]
 
 
 def test_v2ex_topic_id_forms():

@@ -43,7 +43,7 @@ agent-reach read <链接>                   # 按链接自动选渠道
 |---|---|
 | `NEED_SETUP` | 缺依赖或密钥。按提示 `agent-reach add <渠道>`；要密钥时请用户本人提供，再 `agent-reach configure <key>` |
 | `NEED_LOGIN` | 保留已有结果，告诉用户需要登录；`agent-reach login <渠道>` 打开浏览器，由用户本人登录，你绝不代登、不要密码 |
-| `UPSTREAM_BROKEN` | 这个平台暂时有问题，`message` 是出错时的原话。用平台名告诉用户哪个平台暂时用不了、大概是什么原因，不说工具名；原话说明工具过时，才在用户同意后跑一次 `agent-reach update`；不循环重试 |
+| `UPSTREAM_BROKEN` | 这个平台暂时有问题，`message` 是出错时的原话。用平台名告诉用户哪个平台暂时用不了、大概是什么原因，不说工具名；原话说明工具过时，才在用户同意后跑一次 `agent-reach update` 同步工具；不循环重试 |
 | `TIMEOUT` | 看失败阶段和渠道状态（`agent-reach doctor --text`）；不反复重试、不反复开窗 |
 | `RATE_LIMITED` | 平台限流，Reach 已暂停该渠道；按 `retry_after_seconds` 等，不换后端 |
 | `PLATFORM_BLOCKED` | 平台要求验证（验证码/风控）。停下，请用户在官方页面处理；不换账号、不换后端 |
@@ -84,7 +84,7 @@ agent-reach read <链接>                   # 按链接自动选渠道
 | 登录 / 登录过期 | `agent-reach login <渠道>`，由用户本人在打开的窗口里登录 |
 | 退出登录 | `agent-reach logout <渠道>` |
 | 看看状态 / 哪些能用 | `agent-reach doctor --text`；要实测跑 `agent-reach check <渠道> --text` |
-| 升级 / 更新 | `agent-reach update` |
+| 升级 / 更新 | `agent-reach update`（只同步渠道工具和已装 skill；本 fork 不自升级、不装上游版本） |
 | 卸载 | 先 `agent-reach uninstall --dry-run` 给用户看，确认后 `agent-reach uninstall` |
 | 让另一个 AI 也能用 | `agent-reach skill link <那个 AI 的 skill 目录>`；`agent-reach skill` 查看现在放在哪 |
 | 某个 AI 不要用户级的 skill（比如只按项目注册） | `agent-reach skill unlink <那个 AI 的 skill 目录>`；之后 setup 和 update 不再放回去 |
@@ -93,11 +93,11 @@ agent-reach read <链接>                   # 按链接自动选渠道
 
 ## 有新版本时
 
-结果里出现 `meta.update` 就说明有新版本。每次对话只提一次，用用户的语言、大白话：
+结果里出现 `meta.update` 说明**上游**发布了比这个加固 fork 更新的版本。每次对话只提一次，用用户的语言、大白话：
 
-1. 告诉用户有新版本（`meta.update.latest`）。
-2. 从 `meta.update.notes` 挑 1 到 3 个要点说清改了什么。
-3. 问要不要更新；用户同意后才跑 `agent-reach update`。
+1. 告诉用户上游有新版本（`meta.update.latest`），当前是加固 fork（`meta.update.current`，带 `.post` 标识）。
+2. 从 `meta.update.notes` 挑 1 到 3 个要点说清上游改了什么。
+3. 说明 `agent-reach update` 不会把 fork 换成上游版本（那会丢掉全部加固），只同步渠道工具和已装 skill；升级 fork 本体要等维护者合并上游后手动安装新版。用户同意后可以跑 `agent-reach update` 同步工具。
 
 ## 红线
 

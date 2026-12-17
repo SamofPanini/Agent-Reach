@@ -332,39 +332,56 @@ def test_update_check_compares_versions_and_refreshes_the_cache(monkeypatch, lat
     assert (update_notice.notice() is not None) is available
 
 
-def test_upgrade_reinstalls_the_release_with_uv():
-    cmd = manage.upgrade_command("2.0.1")
-    assert cmd[:4] == ["uv", "tool", "install", "--force"] and cmd[-1].endswith("/v2.0.1.zip")
+def test_version_tuple_orders_fork_post_builds():
+    vt = update_notice.version_tuple
+    assert vt("1.6.2") < vt("1.6.2.post1") < vt("1.6.2.post2") < vt("1.6.3")
+    assert vt("v1.6.2.post1") == vt("1.6.2.post1")
+    assert vt("not-a-version") == () and vt("") == ()
 
 
-def test_update_from_a_non_uv_install_moves_itself_to_uv(env, monkeypatch, tmp_path):
-    monkeypatch.setattr(manage, "update_check", lambda: {"current": "2.0.0", "latest": "2.0.1",
-                                                         "update_available": True})
-    monkeypatch.setattr(manage, "install_method", lambda: "other")
-    monkeypatch.setattr(manage.tools, "resolve", lambda c: "/fake/uv" if c == "uv" else None)
-    calls = []
+@pytest.mark.parametrize("method", ["other", "uv", "editable"])
+def test_update_never_installs_upstream_whatever_the_install_method(env, monkeypatch, method):
+    """Fork hardening: update syncs tools; it must not replace this build
+    with upstream — least of all for non-uv installs, which upstream's
+    update moved to a uv install of the upstream release even when
+    upstream had nothing newer."""
+    monkeypatch.setattr(manage, "update_check", lambda: {
+        "current": "1.6.2.post1", "latest": "9.9.9", "update_available": True,
+        "notes": "n", "self_upgrade": "disabled"})
+    monkeypatch.setattr(manage, "install_method", lambda: method)
+    manage.add("bili")
+    import subprocess as sp
 
-    class Done:
-        def __init__(self, stdout=""):
-            self.returncode, self.stdout, self.stderr = 0, stdout, ""
+    ran, real_run = [], sp.run
 
-    exe = tmp_path / ("agent-reach.exe" if os.name == "nt" else "agent-reach")
+    def recording_run(cmd, **kw):
+        ran.append([str(c) for c in cmd])
+        return real_run(cmd, **kw)
 
-    def run(cmd, **kw):
-        calls.append(cmd)
-        if cmd[1:4] == ["tool", "dir", "--bin"]:
-            return Done(str(tmp_path))
-        if cmd[0] == str(exe):
-            return Done(json.dumps({"ok": True, "result": {"user_actions": ["log in to x"],
-                                                           "installation_report": {"markdown": "r"}}}))
-        return Done()
-
-    monkeypatch.setattr(manage.subprocess, "run", run)
+    monkeypatch.setattr(sp, "run", recording_run)
+    env["versions"]["bili-cli"] = "3.0.0"
     out = manage.update()
-    assert calls[0][:4] == ["/fake/uv", "tool", "install", "--force"] and calls[0][-1].endswith("/v2.0.1.zip")
-    assert calls[2] == [str(exe), "setup"]  # no state yet: the new copy sets itself up
-    assert out["upgraded"] and out["installation_report"] == {"markdown": "r"}
-    assert "log in to x" in out["user_actions"]
+    assert out["upgraded"] is False and out["self_upgrade"] == "disabled"
+    assert out["method"] == method
+    assert state.load()["tools"]["bili-cli"]["version"] == "3.0.0", "tools still sync"
+    assert any("does not self-upgrade" in a for a in out["user_actions"])
+    installs = [c for c in ran if "install" in c or "uninstall" in c
+                or any("Panniantong" in part for part in c)]
+    assert installs == [], f"update must not install anything: {installs}"
+    assert not hasattr(manage, "upgrade_command") and not hasattr(manage, "_move_to_uv")
+
+
+def test_update_syncs_tools_even_when_the_release_check_fails(env, monkeypatch):
+    def offline():
+        raise ReachError("UPSTREAM_BROKEN", "could not reach GitHub: offline")
+    monkeypatch.setattr(manage, "update_check", offline)
+    manage.add("bili")
+    env["versions"]["bili-cli"] = "3.0.0"
+    out = manage.update()
+    assert out["upgraded"] is False and "offline" in out["check_error"]
+    assert state.load()["tools"]["bili-cli"]["version"] == "3.0.0"
+    with pytest.raises(ReachError):
+        manage.update(check_only=True)
 
 
 def test_migration_suggests_channels_from_the_old_config(env):
@@ -870,42 +887,18 @@ def test_skill_unlink_survives_update_until_linked_again(env):
 
 
 @pytest.mark.parametrize("method", ["uv", "other"])
-@pytest.mark.parametrize("returncode,payload", [
-    (1, {"ok": True, "result": {"user_actions": []}, "error": None}),
-    (0, {"ok": False, "result": None, "error": {"code": "NEED_SETUP"}}),
-    (0, None),
-])
-def test_update_reports_failed_new_copy_before_removing_old_install(
-    env, monkeypatch, tmp_path, capsys, method, returncode, payload
-):
-    """A downloaded release is not a successful update until its setup/sync succeeds."""
+def test_cli_update_reports_no_self_upgrade_and_still_syncs(env, monkeypatch, capsys, method):
+    """CLI level: even with a newer upstream release, `update` succeeds by
+    syncing tools and reports that this fork was not replaced."""
     from agent_reach.runtime import cli
 
     monkeypatch.setattr(manage, "update_check", lambda: {
-        "current": "2.0.0", "latest": "2.0.1", "update_available": True,
-    })
+        "current": "1.6.2.post1", "latest": "9.9.9", "update_available": True,
+        "notes": "n", "self_upgrade": "disabled"})
     monkeypatch.setattr(manage, "install_method", lambda: method)
-    monkeypatch.setattr(manage.tools, "resolve", lambda c: "/fake/uv" if c == "uv" else None)
-    exe = tmp_path / ("agent-reach.exe" if os.name == "nt" else "agent-reach")
-    monkeypatch.setattr(manage.shutil, "which", lambda c: str(exe))
-    calls = []
-
-    def run(cmd, **kwargs):
-        import subprocess
-
-        calls.append(cmd)
-        if cmd[1:4] == ["tool", "dir", "--bin"]:
-            return subprocess.CompletedProcess(cmd, 0, str(tmp_path), "")
-        if cmd[0] == str(exe):
-            output = json.dumps(payload) if payload is not None else "setup stopped before JSON"
-            return subprocess.CompletedProcess(cmd, returncode, output, "")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    monkeypatch.setattr(manage.subprocess, "run", run)
-    assert cli.main(["update"]) == 1
-    report = json.loads(capsys.readouterr().out)
-    assert report["ok"] is False
-    assert report["error"]["code"] == "UPSTREAM_BROKEN"
-    assert "installed" in report["error"]["message"]
-    assert "setup" in report["error"]["hint"] or "sync-only" in report["error"]["hint"]
-    assert not any("uninstall" in cmd for cmd in calls), "keep the old copy until new setup succeeds"
+    assert cli.main(["update"]) == 0
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert report["ok"] is True
+    assert report["result"]["upgraded"] is False
+    assert report["result"]["self_upgrade"] == "disabled"
+    assert report["result"]["sync"]["version"] == manage.__version__

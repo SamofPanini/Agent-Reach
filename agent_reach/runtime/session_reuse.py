@@ -43,7 +43,7 @@ def _cookies(rows, domains) -> list:
 
 def authorized_sites() -> set:
     """Channels the user explicitly allowed cookie copying for (default: none)."""
-    sites = set()
+    sites: set = set()
     raw_env = os.environ.get("AGENT_REACH_SESSION_REUSE_SITES", "")
     sites.update(s.strip() for s in raw_env.split(",") if s.strip())
     try:

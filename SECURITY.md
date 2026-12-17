@@ -57,17 +57,28 @@ in our release notes unless anonymity is requested.
   `agent-reach login <channel> --import-existing` (one site, one time) or
   `agent-reach configure session-reuse-sites <channel>[,<channel>...]`.
 - **Environment GitHub tokens are not read by default.** The GitHub channel
-  is anonymous unless a token was stored with
-  `agent-reach configure github-token`, or env-token use is opted in via
+  does not use `GH_TOKEN`/`GITHUB_TOKEN` from the environment unless
+  env-token use is opted in (below), and a token stored with
+  `agent-reach configure github-token` is used when configured. It is not
+  fully anonymous, though: when the `gh` CLI backend runs, gh's own stored
+  login (`gh auth login`) is still used, because only the ambient
+  environment variables are stripped. Log out of gh, or do not install it,
+  if GitHub reads must be anonymous. Env-token opt-in is via
   `AGENT_REACH_GITHUB_USE_ENV_TOKEN=1` /
   `agent-reach configure github-use-env-token true`.
 - **Setup does not write agent skill directories by default.** Use
   `agent-reach setup --install-skill`; the skill location can be changed
   with `AGENT_REACH_SKILL_DIR` or `agent-reach configure skill-dir <path>`.
-- **Downloads are pinned.** Upstream tools install at tested versions with
-  exact transitive pins; the OpenCLI extension is pinned by release tag,
-  asset name and SHA-256 and refused on mismatch. ffmpeg is a system
-  prerequisite and is never downloaded.
+- **Downloads are pinned by version; only some are hash-verified.**
+  Upstream tools install at tested versions with exact transitive pins,
+  but pip installs lock versions only — no `--require-hashes`, so a
+  compromised or re-uploaded artifact at the pinned version would not be
+  detected. The OpenCLI extension is pinned by release tag, asset name
+  and SHA-256 and refused on mismatch, and the Node.js archive is checked
+  against the official SHASUMS256.txt. The CloakBrowser browser binary,
+  downloaded by the pinned `cloakbrowser` package, has no hash recorded
+  or verified by this fork. ffmpeg is a system prerequisite and is never
+  downloaded.
 - **Credentials are plaintext on disk** (browser profile, `session.json`,
   native-tool session homes, `config.yaml`), restricted to owner-only
   permissions (0600 files / 0700 directories on POSIX). Encrypted storage
@@ -228,3 +239,34 @@ in our release notes unless anonymity is requested.
   environment (single user, no untrusted local processes in the same
   network namespace); shared-host use with real credentials remains
   unsupported and is not claimed safe by the CA/handoff fixes above.
+
+## Self-upgrade, skill refresh and the debug port (fork hardening, batch 3)
+
+- **Self-upgrade is disabled; `update` never installs upstream.** This
+  fork's version carries a fork marker (e.g. `1.6.2.post1` on upstream
+  1.6.2). `agent-reach update` and `update --check` only report whether
+  upstream published a newer release, then `update` syncs the added
+  channels' tools exactly like `update --sync-only`, whatever the install
+  method (uv, pip, pipx, editable). It never downloads or installs an
+  upstream build over this one; moving to a newer fork build is a
+  deliberate manual install.
+- **`sync` refreshes an already-installed skill.** `agent-reach update`
+  (including `--sync-only`) rewrites the skill files in the agent skill
+  directories where the skill is already installed, so local edits there
+  are overwritten. It does not install the skill into new directories;
+  that stays opt-in via `setup --install-skill` / `skill link`, and a
+  directory unlinked with `skill unlink` is not written again.
+- **Residual risk — the browser debug port has no authentication.** The
+  dedicated browser is launched with
+  `--remote-debugging-address=127.0.0.1 --remote-debugging-port <port>`
+  (default 9222, configurable via `configure browser-port`). The Chrome
+  DevTools Protocol on that port requires no credentials: any process on
+  the same machine (same network namespace) that connects while the
+  browser session lives can fully control the dedicated browser and read
+  or write the cookies of sites logged in there. This is the same
+  "dedicated, isolated environment only" boundary as the proxy relay
+  above, with a wider reach than the relay (which cannot read
+  credentials). Do not run browser channels with real logins on a shared
+  host with untrusted local processes; that environment is outside the
+  supported boundary. The browser is closed after an idle timeout and by
+  `agent-reach browser stop`, which ends the exposure.

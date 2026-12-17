@@ -6,13 +6,10 @@ wraps it in {schema_version, ok, action, result, error}.
 
 from __future__ import annotations
 
-import contextlib
-
 import hashlib
 import json
 import os
 import shutil
-import subprocess
 import sys
 from functools import lru_cache
 from pathlib import Path
@@ -23,9 +20,8 @@ from agent_reach import __version__
 from agent_reach.utils.paths import home_dir
 
 from . import state, tools, update_notice
-from .result import BAD_INPUT, NEED_SETUP, UPSTREAM_BROKEN, ReachError
+from .result import BAD_INPUT, UPSTREAM_BROKEN, ReachError
 
-REPO = update_notice.REPO
 CHECK_FRESH_SECONDS = 24 * 3600
 
 #: Machine prerequisites a channel may list in `prereqs` (keys of tools.TOOLS).
@@ -792,7 +788,12 @@ def _retired_mcp_notice() -> list:
 # ── update ──
 
 def update_check() -> dict:
-    """Live check of the latest release; also refreshes the background notice cache."""
+    """Live check of the latest *upstream* release; refreshes the notice cache.
+
+    Information only: this hardened fork never installs upstream code over
+    itself (see update()). `update_available` means upstream published
+    something newer than this fork build, not that `update` will fetch it.
+    """
     try:
         rel = update_notice.fetch_latest(timeout=15)
     except Exception as exc:  # noqa: BLE001
@@ -806,6 +807,7 @@ def update_check() -> dict:
         "latest": rel["latest"],
         "update_available": update_notice.version_tuple(rel["latest"]) > update_notice.version_tuple(__version__),
         "notes": rel["notes"],
+        "self_upgrade": "disabled",
     }
 
 
@@ -822,14 +824,6 @@ def install_method() -> str:
     if (Path(sys.prefix) / "uv-receipt.toml").is_file():
         return "uv"
     return "other"
-
-
-def _source(version: str) -> str:
-    return f"https://github.com/{REPO}/archive/refs/tags/v{version}.zip"
-
-
-def upgrade_command(version: str) -> List[str]:
-    return ["uv", "tool", "install", "--force", _source(version)]
 
 
 UNINSTALL_PROGRAM = "uv tool uninstall agent-reach"
@@ -900,90 +894,37 @@ def sync(*, install_skill: bool = False) -> dict:
             "old_copies": old_copies}
 
 
-def _finish_update(command: List[str]) -> dict:
-    """Accept the installed copy only after its setup/sync reports success."""
-    failure = ReachError(
-        UPSTREAM_BROKEN,
-        "The new Agent Reach was installed, but its setup/sync did not complete.",
-        hint=f"Run the new copy manually: {subprocess.list2cmdline(command)}",
-    )
-    try:
-        out = subprocess.run(command, capture_output=True, text=True, timeout=1800)
-    except (OSError, subprocess.TimeoutExpired):
-        raise failure from None
-    try:
-        report = json.loads(out.stdout.strip().split("\n")[-1])
-    except (ValueError, IndexError):
-        raise failure from None
-    if (out.returncode != 0 or not isinstance(report, dict)
-            or report.get("ok") is not True or not isinstance(report.get("result"), dict)):
-        raise failure
-    return report["result"]
-
-
-def _move_to_uv(info: dict) -> dict:
-    """This copy was installed with pip/pipx (1.5 style). Install the release with uv, let the
-    new copy set itself up (it removes known old copies), then remove this copy too."""
-    fresh = not state.exists()
-    if fresh and (state.root() / "config.yaml").exists():
-        migrate()  # recorded in state; the new copy's install report explains the upgrade
-    uv = tools.resolve("uv")
-    if not uv:
-        tools.ensure("uv")
-        uv = tools.resolve("uv")
-    if not uv:
-        raise ReachError(NEED_SETUP, "uv could not be installed",
-                         hint="Install uv: https://docs.astral.sh/uv/getting-started/installation/")
-    newest = update_notice.version_tuple(info["latest"]) >= update_notice.version_tuple(__version__)
-    cmd = upgrade_command(info["latest"] if newest else __version__)
-    proc = subprocess.run([uv, *cmd[1:]], capture_output=True, text=True, timeout=900)
-    if proc.returncode != 0:
-        raise ReachError(UPSTREAM_BROKEN, f"upgrade failed: {proc.stderr.strip()[-300:]}",
-                         hint=f"Run manually: {' '.join(cmd)}")
-    bin_dir = subprocess.run([uv, "tool", "dir", "--bin"], capture_output=True, text=True, timeout=60).stdout.strip()
-    exe = Path(bin_dir) / ("agent-reach.exe" if os.name == "nt" else "agent-reach")
-    child = [str(exe), "setup"] if fresh else [str(exe), "update", "--sync-only"]
-    result = _finish_update(child)
-    actions = list(result.get("user_actions") or [])
-    package = Path(__file__).resolve().parents[1]
-    if package.exists():  # a copy the new one does not know about (pip --user, conda, ...)
-        gone = subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "agent-reach"],
-                              capture_output=True, timeout=120).returncode == 0
-        if not gone:
-            actions.append(f"Remove the old Agent Reach copy: `{sys.executable} -m pip uninstall agent-reach`.")
-    found = shutil.which("agent-reach")
-    if not found or os.path.realpath(found) != os.path.realpath(exe):
-        actions.append("Open a new terminal so `agent-reach` runs the new version; if it still does not, "
-                       f"run `{uv} tool update-shell`.")
-    return {**info, "upgraded": True, "method": "moved_to_uv", "sync": result,
-            "installation_report": result.get("installation_report"), "user_actions": actions}
-
-
 def update(check_only: bool = False) -> dict:
-    """Upgrade Agent Reach when a release is newer, then upgrade every added channel's tools."""
-    info = update_check()
+    """Sync channel tools (and refresh an installed skill); never self-upgrade.
+
+    This is a hardened fork. Upstream's update replaced the running copy
+    with the latest upstream release — for non-uv installs it did so even
+    when upstream had nothing newer — which would silently discard every
+    fork hardening. Here `update` only reports whether upstream published
+    a newer release and then does exactly what `update --sync-only` does,
+    whatever the install method (uv, pip, pipx, editable). Moving to a
+    newer fork build is a deliberate, manual install of that build.
+    """
     if check_only:
-        return info
-    method = install_method()
-    if method == "other":
-        return _move_to_uv(info)
-    if info["update_available"] and method != "editable":
-        cmd = upgrade_command(info["latest"])
-        run = [tools.resolve("uv") or cmd[0], *cmd[1:]]
-        try:
-            proc = subprocess.run(run, capture_output=True, text=True, timeout=900)
-        except FileNotFoundError:
-            raise ReachError(NEED_SETUP, "uv is not on PATH",
-                             hint="Install uv: https://docs.astral.sh/uv/getting-started/installation/") from None
-        if proc.returncode != 0:
-            raise ReachError(UPSTREAM_BROKEN, f"upgrade failed: {proc.stderr.strip()[-300:]}",
-                             hint=f"Run manually: {' '.join(cmd)}")
-        exe = shutil.which("agent-reach") or sys.argv[0]
-        synced = _finish_update([exe, "update", "--sync-only"])
-        return {**info, "upgraded": True, "method": method, "sync": synced,
-                "user_actions": synced.get("user_actions", [])}
+        return update_check()
+    try:
+        info = update_check()
+    except ReachError as exc:
+        # The release check is informational; its failure is reported in
+        # the result, never silently swallowed, and must not block syncing
+        # the channel tools the user actually asked to update.
+        info = {"current": __version__, "latest": None, "update_available": False,
+                "notes": "", "self_upgrade": "disabled",
+                "check_error": f"{exc.code}: {exc.message}"}
     synced = sync()
-    return {**info, "upgraded": False, "method": method, "sync": synced, "user_actions": synced["user_actions"]}
+    actions = list(synced["user_actions"])
+    if info["update_available"]:
+        actions.append(
+            f"Upstream Agent Reach {info['latest']} is newer than this hardened fork "
+            f"({__version__}). This build does not self-upgrade and was not replaced; "
+            "channel tools were synced. Install a newer fork build manually to move up.")
+    return {**info, "upgraded": False, "method": install_method(),
+            "sync": synced, "user_actions": actions}
 
 
 # ── uninstall ──
@@ -1058,6 +999,7 @@ def configure(key: str, value: str) -> dict:
 
         if browser.watcher_running():  # our browser on the old port; it reopens on the new one when next used
             browser.stop()
+    parsed: object  # bool | int | str | None, depending on the key
     if key == "github-use-env-token":
         parsed = value.strip().lower() in ("1", "true", "yes")
     elif key == "browser-port":

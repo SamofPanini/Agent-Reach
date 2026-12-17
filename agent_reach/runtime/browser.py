@@ -16,8 +16,8 @@ import platform
 import re
 import shutil
 import signal
-import ssl
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -489,7 +489,7 @@ def bump_ca_config_generation(fingerprint=_GENERATION_FINGERPRINT_UNSET) -> int:
     the recorded one untouched.
     """
     generation = ca_config_generation() + 1
-    changes = {"ca_config_generation": generation}
+    changes: dict = {"ca_config_generation": generation}
     if fingerprint is not _GENERATION_FINGERPRINT_UNSET:
         changes["ca_generation_fingerprint"] = fingerprint or ""
     update_state(**changes)
@@ -1103,8 +1103,6 @@ def _launch(url: str, *, headless: bool = True) -> None:
     The watcher launches Cloak through its public SDK on every OS. System
     Chrome fallback uses pipe loading on POSIX and Web Store loading on Windows.
     """
-    from agent_reach.config import Config
-
     from .result import UPSTREAM_BROKEN, ReachError
 
     if is_running():
@@ -1191,6 +1189,7 @@ def _launch(url: str, *, headless: bool = True) -> None:
             + ("; the proxy credential handoff file could not be deleted "
                "and must be removed manually (see warning)"
                if handoff_left else "")) from None
+    assert proc is not None  # spawn succeeded; spawn_error above covers failure
     if not wait_for(lambda: is_running() or proc.poll() is not None, START_WAIT, interval=0.2) or not is_running():
         handoff_left = _handoff is not None and not _remove_handoff(_handoff)
         tail = ""

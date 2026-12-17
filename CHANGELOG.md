@@ -6,6 +6,17 @@ All notable changes to this project will be documented in this file.
 
 ---
 
+## [1.6.2.post1] - fork hardening batch 3
+
+Hardened fork build on upstream 1.6.2 (batch 1–2 hardening merged to fork
+main first). `agent-reach update` no longer self-upgrades or installs
+upstream over the fork — it only syncs channel tools and refreshes an
+installed skill; GitHub targets reject all-dots owner/repo segments and
+are whitelist-validated and quoted; ruff/mypy are green and CI workflows
+use least-privilege permissions with SHA-pinned actions; SECURITY.md now
+states the gh stored-login behavior, download hash coverage, skill
+refresh on sync, and the unauthenticated browser debug port boundary.
+
 ## [1.6.2] - 2026-12-12
 
 中文：

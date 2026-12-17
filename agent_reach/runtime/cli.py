@@ -64,7 +64,8 @@ For the user:
   agent-reach skill [link|unlink <dir>]   where the agent skill is; link it for another AI, or unlink one for good
   agent-reach doctor [--text]             status of every channel and installed tool versions (no network)
   agent-reach check [channel] [--text]    live-test channels; --search tests search/jobs only
-  agent-reach update [--check]            upgrade Agent Reach, every added channel's tools and the skill
+  agent-reach update [--check|--sync-only]  sync every added channel's tools and refresh an installed skill;
+                                          this hardened fork never self-upgrades or installs upstream
   agent-reach configure <key> [value]     groq-key | openai-key | proxy | github-token | browser-port | proxy-ca-sha256 | proxy-allow-plaintext-local
   agent-reach uninstall [--dry-run]       remove everything Agent Reach installed
 """

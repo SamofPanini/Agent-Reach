@@ -12,7 +12,12 @@ import json
 import shutil
 from pathlib import Path
 
-from agent_reach.utils.paths import ensure_no_symlink_path, home_dir, make_private_dir, tighten_private_tree
+from agent_reach.utils.paths import (
+    ensure_no_symlink_path,
+    home_dir,
+    make_private_dir,
+    tighten_private_tree,
+)
 
 
 def sessions_root() -> Path:

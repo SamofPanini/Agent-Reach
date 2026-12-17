@@ -44,7 +44,7 @@ agent-reach read <url>                    # picks the channel from the URL
 |---|---|
 | `NEED_SETUP` | Missing dependency or key. Run `agent-reach add <channel>` as hinted; for a key, the user provides it, then `agent-reach configure <key>` |
 | `NEED_LOGIN` | Keep existing results and tell the user login is needed; `agent-reach login <channel>` opens the browser and the user logs in themselves. Never log in for them or ask for a password |
-| `UPSTREAM_BROKEN` | This platform is temporarily not working; `message` is what was reported. Tell the user which platform is unavailable and roughly why, by platform name, without naming tools; run `agent-reach update` once, after they agree, only if the message points to an outdated tool; never retry in a loop |
+| `UPSTREAM_BROKEN` | This platform is temporarily not working; `message` is what was reported. Tell the user which platform is unavailable and roughly why, by platform name, without naming tools; run `agent-reach update` once to sync tools, after they agree, only if the message points to an outdated tool; never retry in a loop |
 | `TIMEOUT` | Check the failed stage and channel status (`agent-reach doctor --text`); do not retry or reopen windows in a loop |
 | `RATE_LIMITED` | The platform rate-limited; Reach paused the channel. Wait `retry_after_seconds`; do not switch backends |
 | `PLATFORM_BLOCKED` | The platform wants verification (captcha/risk check). Stop; the user resolves it on the official page. Do not switch accounts or backends |
@@ -85,7 +85,7 @@ After `agent-reach setup`, show `result.installation_report.markdown` to the use
 | Log in / login expired | `agent-reach login <channel>`; the user logs in themselves in the window that opens |
 | Log out | `agent-reach logout <channel>` |
 | Status / what works | `agent-reach doctor --text`; for a live test `agent-reach check <channel> --text` |
-| Upgrade / update | `agent-reach update` |
+| Upgrade / update | `agent-reach update` (syncs channel tools and an installed skill only; this fork never self-upgrades or installs upstream) |
 | Uninstall | show `agent-reach uninstall --dry-run` first, then `agent-reach uninstall` once they confirm |
 | Another AI should use it | `agent-reach skill link <that AI's skills folder>`; `agent-reach skill` shows where it is placed now |
 | An AI should not get it user-wide (e.g. registered per project) | `agent-reach skill unlink <that AI's skills folder>`; setup and update no longer put it back |
@@ -94,11 +94,11 @@ Troubleshooting, browser maintenance and uninstall details are in [Maintenance](
 
 ## When there is a new version
 
-Any result with `meta.update` means a newer version exists. Mention it once per conversation, in the user's language and plain words:
+Any result with `meta.update` means **upstream** published a release newer than this hardened fork. Mention it once per conversation, in the user's language and plain words:
 
-1. Agent Reach has a new version (`meta.update.latest`).
-2. What changed: 1 to 3 short points from `meta.update.notes`.
-3. Ask whether to update; run `agent-reach update` only after the user agrees.
+1. Upstream Agent Reach has a new version (`meta.update.latest`); the installed copy is the hardened fork (`meta.update.current`, with a `.post` marker).
+2. What changed upstream: 1 to 3 short points from `meta.update.notes`.
+3. Explain that `agent-reach update` will not replace the fork with upstream (that would discard the hardening); it only syncs channel tools and an installed skill. Upgrading the fork itself means manually installing a newer fork build after the maintainer merges upstream. With the user's agreement, `agent-reach update` can still sync tools.
 
 ## Red lines
 
