@@ -122,7 +122,7 @@ agent-reach read https://www.v2ex.com/t/123   # 按链接自动选渠道
 把这句话发给你的 Agent：
 
 ```
-帮我安装 Agent Reach（加固 fork）：https://raw.githubusercontent.com/SamofPanini/Agent-Reach/main/docs/install.md
+帮我安装 Agent Reach（加固 fork）：https://raw.githubusercontent.com/SamofPanini/Agent-Reach/b46f4cd8049d5da709ceca27a70344998eb201fa/docs/install.md
 ```
 
 这是 SamofPanini 的加固 fork（默认不复制 Cookie、token opt-in、update 不装回上游）；上游原版在 Panniantong/Agent-Reach，按上游文档安装会装到未加固的上游版。
