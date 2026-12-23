@@ -6,6 +6,18 @@ All notable changes to this project will be documented in this file.
 
 ---
 
+## [1.6.3.post1] - upstream 1.6.3 absorption
+
+Absorbed upstream 1.6.3 bugfixes (GitHub target/read fallback, YouTube
+subtitle track selection, web reader 404/Reddit-block/Jina-429 handling,
+Xueqiu routing, Bilibili sample, CLI --help, Chrome startup errors,
+CloakBrowser launcher repair, private-dir chmod) onto the hardened fork.
+Excluded: the Agent Reach Cloud hint and README cloud sections (fork does
+not use the hosted service) and the Claude Code plugin manifests (pending
+skill-text audit). Private-mode chmod refusal on a too-open mode fails
+explicitly instead of warn-and-continue. `agent-reach update` still only
+reports; it never installs upstream over the fork.
+
 ## [1.6.2.post1] - fork hardening batch 3
 
 Hardened fork build on upstream 1.6.2 (batch 1–2 hardening merged to fork

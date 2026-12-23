@@ -40,6 +40,7 @@ from agent_reach.utils.paths import (
     home_dir,
     make_private_dir,
     read_small_text_no_follow,
+    set_private_mode,
 )
 
 _MAX_CONFIG_BYTES = 1024 * 1024
@@ -135,8 +136,8 @@ def _config_transaction_lock(config_path: Path) -> Iterator[None]:
     )
     fd = os.open(lock_path, flags, stat.S_IRUSR | stat.S_IWUSR)
     try:
-        if sys.platform != "win32" and hasattr(os, "fchmod"):
-            os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+        if sys.platform != "win32":
+            set_private_mode(fd, 0o600)
         deadline = time.monotonic() + _LOCK_WAIT_SECONDS
         while not _try_lock_fd(fd):
             if time.monotonic() >= deadline:
@@ -171,8 +172,8 @@ def _atomic_write_yaml(target: Path, data: dict) -> None:
     tmp_path = Path(tmp_name)
     committed = False
     try:
-        if sys.platform != "win32" and hasattr(os, "fchmod"):
-            os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+        if sys.platform != "win32":
+            set_private_mode(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             yaml.safe_dump(
                 data,
@@ -189,7 +190,9 @@ def _atomic_write_yaml(target: Path, data: dict) -> None:
         _reject_symlink(target, "配置文件")
         os.replace(tmp_path, target)
         committed = True
-        if sys.platform != "win32":
+        if sys.platform != "win32" and stat.S_IMODE(target.stat().st_mode) != 0o600:
+            # Too-open mode must be tightened; a refused chmod here is a
+            # committed write with loose permissions, reported as such.
             os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
 
         # Persist the rename where directory fsync is supported.

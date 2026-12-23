@@ -397,12 +397,11 @@ class TestConfigTransactions:
         assert victim.read_text(encoding="utf-8") == "victim-data"
         assert not config_file.exists()
 
-    def test_post_replace_chmod_failure_reports_committed(
+    def test_refused_chmod_with_private_mode_still_commits(
             self, tmp_path, monkeypatch):
         import os
         import sys
 
-        from agent_reach.config import ConfigWriteError
 
         if sys.platform == "win32":
             pytest.skip("post-replace chmod is POSIX-only")
@@ -414,17 +413,17 @@ class TestConfigTransactions:
             raise PermissionError("chmod denied")
 
         monkeypatch.setattr(os, "chmod", fail_chmod)
-        with pytest.raises(ConfigWriteError) as caught:
-            config.set("key", "after")
-        # The replace already happened: the error must say committed, the
-        # new value is on disk, and the in-memory view matches disk.
-        assert caught.value.committed is True
+        # Upstream #884: the temp file is already 0600, so no chmod is
+        # needed and a refused chmod cannot break the write. A too-open
+        # mode with refused chmod still fails (test_private_file_writes).
+        config.set("key", "after")
         assert Config(config_path=config_file,
                       read_only=True).get("key") == "after"
         assert config.get("key") == "after"
 
     def test_pre_replace_failure_reports_not_committed(
             self, tmp_path, monkeypatch):
+
         from agent_reach.config import ConfigWriteError
 
         config_file = tmp_path / "config.yaml"

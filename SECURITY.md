@@ -84,7 +84,9 @@ in our release notes unless anonymity is requested.
   permissions (0600 files / 0700 directories on POSIX). Encrypted storage
   is planned but not yet implemented; protect the home directory accordingly.
 - **Third-party data flows (not yet opt-in gated; batch 2):** the web
-  channel sends search queries to Exa and page URLs to Jina Reader;
+  channel sends search queries to Exa and page URLs to Jina Reader
+  (on a Jina HTTP 429 the same URL is retried via Exa, so a read URL may
+  go to either service);
   Xiaoyuzhou transcription sends audio to Groq when a key is configured.
   Do not use these channels for sensitive topics until backend choice /
   explicit opt-in lands.
@@ -243,7 +245,7 @@ in our release notes unless anonymity is requested.
 ## Self-upgrade, skill refresh and the debug port (fork hardening, batch 3)
 
 - **Self-upgrade is disabled; `update` never installs upstream.** This
-  fork's version carries a fork marker (e.g. `1.6.2.post1` on upstream
+  fork's version carries a fork marker (e.g. `1.6.3.post1` on upstream
   1.6.2). `agent-reach update` and `update --check` only report whether
   upstream published a newer release, then `update` syncs the added
   channels' tools exactly like `update --sync-only`, whatever the install

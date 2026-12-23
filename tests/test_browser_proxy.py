@@ -1144,18 +1144,18 @@ def test_spawn_failure_error_names_undeletable_handoff(_home, monkeypatch, capsy
 # ── Dot AR-01 v6: config transaction lock, committed semantics, pending
 # generation convergence ──
 
-def test_configure_ca_chmod_failure_after_replace_reports_committed(
+def test_configure_ca_refused_chmod_with_private_mode_commits(
         isolated_home, monkeypatch):
-    # The atomic replace succeeds but post-replace permission tightening
-    # fails: the error must report the config as committed (never "NOT
-    # committed"), the revocation must be on disk, and the generation
-    # must still advance so the state converges in the same call.
+    # Upstream #884: config temp file is already 0600, so a refused chmod
+    # needs no tightening and must not break CA revocation; the revocation
+    # lands on disk and the generation advances in the same call. A
+    # too-open mode with refused chmod still fails explicitly
+    # (test_private_file_writes).
     import os
     import sys
 
     from agent_reach.config import Config
     from agent_reach.runtime import manage
-    from agent_reach.runtime.result import ReachError
 
     if sys.platform == "win32":
         pytest.skip("post-replace chmod is POSIX-only")
@@ -1167,12 +1167,7 @@ def test_configure_ca_chmod_failure_after_replace_reports_committed(
     monkeypatch.setattr(
         os, "chmod",
         lambda *a, **k: (_ for _ in ()).throw(PermissionError("chmod denied")))
-    with pytest.raises(ReachError) as caught:
-        manage.configure("proxy-ca-sha256", "none")
-    message = str(caught.value)
-    assert "config was committed" in message
-    assert "NOT committed" not in message
-    assert "permissions" in message
+    manage.configure("proxy-ca-sha256", "none")
     assert calls == ["terminate", "remove"]
     assert Config(read_only=True).get("proxy_ca_sha256") is None
     assert browser.ca_config_generation() == generation_before + 1

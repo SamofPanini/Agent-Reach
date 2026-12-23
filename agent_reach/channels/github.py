@@ -31,7 +31,7 @@ _API = "https://api.github.com"
 # crafted target like "../zen" cannot normalize into a non-repository API
 # path (/repos/../zen -> /zen) carrying the user's token.
 _TARGET_RE = re.compile(
-    r"^(?:https?://(?:www\.)?github\.com/)?"
+    r"^(?:https?://(?:www\.)?github\.com(?::\d+)?/)?"
     r"([A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38})/"
     r"([A-Za-z0-9._-]{1,100}?)(?:\.git)?"
     r"(?:/(?:issues|pull)/(\d+))?/?(?:[?#].*)?$"
@@ -169,7 +169,15 @@ class GitHubChannel(Channel):
     def can_handle(self, url: str) -> bool:
         from agent_reach.utils.url import host_matches
 
-        return host_matches(url, "github.com")
+        if not host_matches(url, "github.com"):
+            return False
+        # Only claim URLs the read backend can parse. File, tree, release and
+        # PR-files pages are GitHub pages the web channel can render instead.
+        try:
+            _parse_target(url)
+        except ReachError:
+            return False
+        return True
 
     # ── unified entry backends ──
 

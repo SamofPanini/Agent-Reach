@@ -66,6 +66,16 @@ def ensure_no_symlink_path(path: str | Path, label: str = "路径") -> Path:
     return target
 
 
+def set_private_mode(fd: int, mode: int) -> None:
+    """Give an open file or directory exactly `mode`; no chmod call when it already has it.
+
+    Some sandboxes refuse every chmod, even one that changes nothing (#684). A mode that
+    is still too open must be tightened, so there the refusal is raised.
+    """
+    if hasattr(os, "fchmod") and stat.S_IMODE(os.fstat(fd).st_mode) != mode:
+        os.fchmod(fd, mode)
+
+
 def make_private_dir(path: str | Path) -> Path:
     """Create a directory restricted to the current user where supported."""
     target = ensure_no_symlink_path(path, "私密目录")
@@ -80,8 +90,7 @@ def make_private_dir(path: str | Path) -> Path:
         dir_fd = os.open(target, flags)
         try:
             ensure_no_symlink_path(target, "私密目录")
-            if hasattr(os, "fchmod"):
-                os.fchmod(dir_fd, 0o700)
+            set_private_mode(dir_fd, 0o700)
         finally:
             os.close(dir_fd)
     return target
@@ -122,6 +131,18 @@ def tighten_private_tree(root: str | Path) -> None:
     except OSError:
         pass
 
+def _warn_private_dir_mode(target: Path, reason: str) -> None:
+    """Report a chmod the environment refused, without failing the command."""
+    try:
+        mode = oct(stat.S_IMODE(target.stat().st_mode))
+    except OSError:
+        mode = "unknown"
+    print(
+        f"警告：{reason}，{target} 保持现有权限 {mode}",
+        file=sys.stderr,
+        flush=True,
+    )
+
 
 def _replace(src: Path, dst: Path) -> None:
     """os.replace; on Windows retry briefly while another process has `dst` open."""
@@ -141,29 +162,20 @@ def atomic_write_private_text(
     *,
     encoding: str = "utf-8",
 ) -> Path:
-    """Atomically replace a private text file without following symlinks.
-
-    The parent is owner-only, the temporary file is created beside the target
-    with mode ``0o600``, and both the parent and target are checked before the
-    final rename. ``os.replace`` replaces a late target symlink itself rather
-    than following it into another file.
-    """
+    """Atomically replace a private text file without following symlinks."""
     target = Path(path)
     parent = target.parent
     ensure_no_symlink_path(parent, "父目录")
     make_private_dir(parent)
     ensure_no_symlink_path(parent, "父目录")
     ensure_no_symlink_path(target, "目标文件")
-
     fd, tmp_name = tempfile.mkstemp(
-        dir=str(parent),
-        prefix=f".{target.name}.",
-        suffix=".tmp",
+        dir=str(parent), prefix=f".{target.name}.", suffix=".tmp",
     )
     tmp_path = Path(tmp_name)
     try:
-        if sys.platform != "win32" and hasattr(os, "fchmod"):
-            os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+        if sys.platform != "win32":
+            set_private_mode(fd, 0o600)
         handle = os.fdopen(fd, "w", encoding=encoding)
         fd = -1
         with handle:
