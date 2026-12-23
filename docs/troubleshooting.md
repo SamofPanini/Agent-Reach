@@ -56,14 +56,16 @@ Search-only acceptance is shown as search_ready, not proof that every action wor
 
 ## Install, update and roll back
 
-Agent Reach is installed with uv. A copy installed another way (pip or pipx, as 1.5 was) moves itself to uv on the next `agent-reach update`; your channels, keys and logins under `~/.agent-reach/` are kept.
+This hardened fork is installed from a pinned source commit of SamofPanini/Agent-Reach (see [install.md](install.md)); the fork publishes no GitHub releases, so there is no release ZIP to install or roll back to. `agent-reach update` only syncs every added channel's tools, refreshes an installed skill and reports whether upstream published a newer release: it never self-upgrades, never installs upstream code over the fork, and never moves a pip/pipx copy to uv by itself. Moving to another fork build (newer or older) is a deliberate manual install of that pinned commit; your channels, keys and logins under `~/.agent-reach/` are kept.
 
-A new version broke something? Go back to the previous release, then line the tools and skill up with it:
+A new build broke something? Roll back by reinstalling the previous pinned fork commit you were running, then line the tools and skill up with it:
 
 ```bash
-uv tool install --force https://github.com/Panniantong/Agent-Reach/archive/refs/tags/v<previous>.zip
+uv tool install --force git+https://github.com/SamofPanini/Agent-Reach@<previous-pinned-commit>
 agent-reach update --sync-only
 ```
+
+Do not roll back to an upstream release archive: that installs the unhardened upstream build and discards the fork hardening.
 
 Removed default channels stay removed across updates; `agent-reach add <channel>` brings one back.
 

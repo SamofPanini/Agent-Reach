@@ -86,7 +86,7 @@ agent-reach read https://www.v2ex.com/t/123   # picks the channel from the link
 ### ✅ Before you start, you might want to know
 
 - **Which agents?** Every agent.
-- **Does it touch my browser and accounts?** Login channels use Agent Reach's own browser, in the background without windows. The first time a site is used, that site's login is copied over from your Chrome; your browser is not changed and passwords are never read. The copied login is usually your main account, so switching to a secondary one is recommended, see Security below. Details: [session setup](../agent_reach/skill/references/sessions.md).
+- **Does it touch my browser and accounts?** Login channels use Agent Reach's own browser, in the background without windows. This hardened fork does not copy your existing Chrome login cookies by default; a site's login is reused only after you explicitly opt in for that site. Your browser is not changed and passwords are never read. A reused login is usually your main account, so switching to a secondary one is recommended, see Security below. Details: [session setup](../agent_reach/skill/references/sessions.md).
 
 ---
 
@@ -122,10 +122,10 @@ This table reflects the current release.
 Send this to your agent:
 
 ```
-Install Agent Reach: https://raw.githubusercontent.com/Panniantong/Agent-Reach/main/docs/install.md
+Install Agent Reach (hardened fork): https://raw.githubusercontent.com/SamofPanini/Agent-Reach/b46f4cd8049d5da709ceca27a70344998eb201fa/docs/install.md
 ```
 
-Whether you're installing or upgrading, this one command is all you need.
+This is SamofPanini's hardened fork (no cookie copying by default, token use is opt-in, and `update` never installs upstream code over the fork). The upstream original is Panniantong/Agent-Reach; following the upstream guide installs the unhardened upstream build. Whether you're installing or upgrading, this one command is all you need.
 
 The agent does the rest. Along the way you may be asked to:
 
@@ -133,7 +133,7 @@ The agent does the rest. Along the way you may be asked to:
 - **Allow installing uv**: uv is a small tool that installs command-line programs; no admin password needed. The agent installs it first if it's missing and tells you.
 - **Pick optional channels**: afterwards the agent tells you what works now (web, YouTube, GitHub, V2EX, Bilibili) and what else you can add. Pick now, or later just say "add Xiaohongshu"; one command sets it up.
 
-About logins: some platforms reuse the logins already on your computer. Want a specific account instead, such as a secondary one? Just tell your agent. The agent never logs in for you and never asks for your password.
+About logins: this fork does not copy the login cookies already on your computer by default; reuse is opt-in per site. Want a specific account instead, such as a secondary one? Just tell your agent. The agent never logs in for you and never asks for your password.
 
 > ⚠️ The PyPI package named `agent-reach` is NOT this project. Don't install it from PyPI; use the GitHub URL in install.md.
 
@@ -150,7 +150,7 @@ Just tell your agent in plain words:
 | "How is Agent Reach doing?" | tells you which channels work right now, and which worked before but broke since |
 | "Add Xiaohongshu" / "Remove Xiaohongshu" | turns it on and installs what it needs / turns it off and clears its login and private tools |
 | "My Xiaohongshu login expired" / "Switch accounts" / "Log out" | opens a login window where you sign in yourself / clears that site's login |
-| "Upgrade Agent Reach" | updates the program and every channel's tools in one go, and tells you anything left to do |
+| "Upgrade Agent Reach" | syncs every channel's tools and reports whether upstream published a newer release; this fork never self-upgrades, so moving to a newer fork build is a deliberate manual install |
 | "Uninstall Agent Reach" | lists what would be removed first, and removes it once you confirm |
 | "Let my other AI use it too" | gives that AI its own copy of the instructions |
 
@@ -182,9 +182,9 @@ Platforms change and tools break all the time. Switching tools only means updati
 ## Security
 
 - **Read-only**: it searches and reads; it never posts, comments, likes or sends messages.
-- **It never logs in for you or asks for your password.** Some platforms reuse a login already on your computer (that one site only, your browser unchanged); a login window opens only when you really need to sign in again, and you do it yourself.
+- **It never logs in for you or asks for your password.** This fork does not copy login cookies already on your computer by default; only after you explicitly opt in per site do some platforms reuse that site's login (that one site only, your browser unchanged). A login window opens only when you really need to sign in again, and you do it yourself.
 - **The dedicated browser is open to this computer only**; other machines can't connect to it.
-- **Use a secondary account.** The reused login is usually your main account, and platforms may restrict accounts used for automation. To switch, just tell your agent.
+- **Use a secondary account.** A login reused after explicit opt-in is usually your main account, and platforms may restrict accounts used for automation. To switch, just tell your agent.
 - **Never paste keys into a chat**: run `agent-reach configure groq-key` in your own terminal to enter one.
 
 ### 🗑️ Uninstall
