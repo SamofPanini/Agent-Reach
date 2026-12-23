@@ -19,11 +19,11 @@ This is the SamofPanini hardened fork of Panniantong/Agent-Reach. Install only f
 ## 1. Install and set up
 
 ```bash
-uv tool install git+https://github.com/SamofPanini/Agent-Reach@66778d29d202e8d0ba62cf17a5b7c7b53bae6703
+uv tool install git+https://github.com/SamofPanini/Agent-Reach@9b00203d92c8ec45c6ec254c49270bd2db3da6b3
 agent-reach setup
 ```
 
-This installs a pinned source commit of the hardened fork (version 1.6.2.post1), not a release download: this fork publishes no GitHub releases, so any `releases/latest/...` URL is a dead link. `git` must be on PATH (uv clones the repository), and uv builds the package from source. After installing, run `agent-reach version` and confirm it reports 1.6.2.post1.
+This installs a pinned source commit of the hardened fork (version 1.6.3.post1), not a release download: this fork publishes no GitHub releases, so any `releases/latest/...` URL is a dead link. `git` must be on PATH (uv clones the repository), and uv builds the package from source. After installing, run `agent-reach version` and confirm it reports 1.6.3.post1.
 
 `agent-reach` not found after install? Run `uv tool update-shell` and open a new shell.
 
@@ -48,7 +48,7 @@ It syncs every added channel's tools and refreshes an installed skill, and repor
 1. Install uv if it is missing (see step 0).
 2. Install 1.6:
    ```bash
-   uv tool install --force git+https://github.com/SamofPanini/Agent-Reach@66778d29d202e8d0ba62cf17a5b7c7b53bae6703
+   uv tool install --force git+https://github.com/SamofPanini/Agent-Reach@9b00203d92c8ec45c6ec254c49270bd2db3da6b3
    ```
 3. Open a new shell and check `agent-reach version` prints JSON. If it still prints the old line, run `uv tool update-shell`, open a new shell and check again.
 4. Run `agent-reach setup`. It keeps `~/.agent-reach/config.yaml`, removes the old Agent Reach program (only Agent Reach itself, never the user's other tools) and refreshes the skill for every AI.
